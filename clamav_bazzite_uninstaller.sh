@@ -1,4 +1,10 @@
 #!/bin/bash
+# ==============================================================================
+# Bazzite ClamAV EDR - Automated Uninstaller
+# Repository : https://github.com/adjieputnug/bazzite_clamav_edr
+# License    : MIT License (see LICENSE)
+# Upstream   : ClamAV (https://www.clamav.net/, GPL-2.0) | Bazzite (https://bazzite.gg/, Apache-2.0)
+# ==============================================================================
 
 # Otomatis meminta elevasi sudo jika dijalankan sebagai user biasa
 if [ "$EUID" -ne 0 ]; then

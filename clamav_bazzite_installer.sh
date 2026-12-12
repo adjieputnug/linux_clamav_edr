@@ -1,4 +1,10 @@
 #!/bin/bash
+# ==============================================================================
+# Bazzite ClamAV EDR - Automated Installer
+# Repository : https://github.com/adjieputnug/bazzite_clamav_edr
+# License    : MIT License (see LICENSE)
+# Upstream   : ClamAV (https://www.clamav.net/, GPL-2.0) | Bazzite (https://bazzite.gg/, Apache-2.0)
+# ==============================================================================
 
 # Pastikan script dijalankan sebagai root (sudo atau pkexec)
 if [ "$EUID" -ne 0 ]; then

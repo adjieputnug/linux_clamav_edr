@@ -43,3 +43,19 @@ To completely remove ClamAV EDR (services, overrides, CLI commands, configs, vir
 sudo ./clamav_bazzite_uninstaller.sh
 ```
 Then reboot with `systemctl reboot` to finalize the `rpm-ostree` layer removal.
+
+## Sources, Attribution & Licensing
+
+This project's automation scripts are licensed under the **MIT License** (see [LICENSE](./LICENSE)).
+
+The scripts configure and orchestrate the following upstream open-source projects via system packages (not bundled or redistributed in this repository):
+
+| Upstream Project | Source / Documentation | License |
+| :--- | :--- | :--- |
+| **ClamAV** (Cisco Talos) | https://www.clamav.net/ \| https://github.com/Cisco-Talos/clamav \| https://docs.clamav.net/ | GPL-2.0 |
+| **Bazzite OS** (Universal Blue) | https://bazzite.gg/ \| https://github.com/ublue-os/bazzite | Apache-2.0 |
+| **rpm-ostree** (CoreOS / Fedora Atomic) | https://github.com/coreos/rpm-ostree | LGPL-2.0 / Apache-2.0 / MIT |
+| **Info-ZIP** (`zip` & `unzip`) | https://infozip.sourceforge.net/ | Info-ZIP License |
+| **libnotify** (`notify-send`) | https://gitlab.gnome.org/GNOME/libnotify | LGPL-2.1 |
+
+> **Disclaimer:** This is an independent community automation project and is not officially affiliated with, endorsed by, or sponsored by Cisco/ClamAV or Universal Blue/Bazzite.
