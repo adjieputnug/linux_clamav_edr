@@ -30,9 +30,9 @@ Universal automated installer, uninstaller, CLI security suite, and **Native Rus
 | :---: |
 | ![About & References](./assets/screenshots/10-about.png) |
 
-### Dynamic Web Filter Block Pages (`127.0.0.2:80`)
+### Dynamic Web Filter Block Pages (`127.0.0.2:80` & `443`)
 
-When a blocked HTTP domain is accessed, `clam-blockpage.service` serves an instant `403 Forbidden` page dynamically identifying the blocked URL, security category, threat feed reference, and whitelist command:
+When a blocked HTTP or HTTPS domain is accessed, `clam-blockpage.service` (backed by the local Sinkhole-CA) serves an instant `403 Forbidden` page dynamically identifying the blocked URL, security category, threat feed reference, and whitelist command:
 
 | Cryptomining (`NoCoin`) | Malware & Phishing (`Malware-Filter / Phishing Army`) | Ads & Trackers (`StevenBlack`) |
 | :---: | :---: | :---: |
