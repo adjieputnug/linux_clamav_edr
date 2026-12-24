@@ -51,6 +51,8 @@ check_service "clam-watcher.service" "EDR Active Response Watcher"
 check_service "clam-cleanup.timer" "7-Day Quarantine Retention"
 check_service "clam-ips-watcher.service" "Active IPS Auto-Ban Watcher"
 check_service "suricata.service" "Suricata Network IDS Engine"
+check_service "clam-firewall.service" "CIS Endpoint Firewall"
+check_service "clam-intel-update.timer" "Daily Threat Intel Auto-Update"
 echo "----------------------------------------------------------"
 if command -v clam-webfilter >/dev/null 2>&1; then
     wf_state=$(clam-webfilter status 2>/dev/null | sed -n 's/^STATE=//p')
@@ -60,7 +62,17 @@ if command -v clam-appfilter >/dev/null 2>&1; then
     af_state=$(clam-appfilter status 2>/dev/null | sed -n 's/^APPFILTER_STATE=//p')
     echo "Apps Filter (nftables)        : ${af_state:-UNKNOWN}"
 fi
+if command -v clam-firewall >/dev/null 2>&1; then
+    fw_state=$(clam-firewall status 2>/dev/null | sed -n 's/^FIREWALL_STATE=//p')
+    echo "Endpoint Firewall (CIS)       : ${fw_state:-UNKNOWN}"
+fi
+if command -v clam-ids >/dev/null 2>&1; then
+    ids_out=$(clam-ids status 2>/dev/null || true)
+    c2_cnt=$(echo "$ids_out" | sed -n 's/^C2_IP_COUNT=//p')
+    warp_st=$(echo "$ids_out" | sed -n 's/^WARP_STATUS=//p')
+    echo "C2/DROP Blocklist & WARP      : ${c2_cnt:-0} IPs | WARP: ${warp_st:-unknown}"
+fi
 echo "----------------------------------------------------------"
 echo "Command: clam-status | clam-start | clam-stop | clam-restore"
-echo "Filter  : clam-webfilter | clam-appfilter | clam-ids | clamav-edr-ui"
+echo "Filter  : clam-webfilter | clam-appfilter | clam-firewall | clam-ids | clamav-edr-ui"
 echo "=========================================================="

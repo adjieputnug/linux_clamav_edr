@@ -506,6 +506,7 @@ enum Tab {
     Exclusions,
     WebFilter,
     AppsFilter,
+    Firewall,
     IdsIps,
 }
 
@@ -551,6 +552,12 @@ struct ClamAVEdrApp {
     wf_blacklist_count: String,
     wf_whitelist_count: String,
     wf_last_updated: String,
+    wf_auto_update: String,
+    wf_cat_malware: bool,
+    wf_cat_c2: bool,
+    wf_cat_mining: bool,
+    wf_cat_ads: bool,
+    wf_cat_adult: bool,
     wf_custom_lists: String,
     wf_domain_input: String,
 
@@ -564,10 +571,31 @@ struct ClamAVEdrApp {
     af_port_input: String,
     af_offline_cmd: String,
 
+    fw_state: String,
+    fw_block_icmp: bool,
+    fw_block_ssh: bool,
+    fw_default_deny: bool,
+    fw_anti_portscan: bool,
+    fw_in_tcp: String,
+    fw_in_udp: String,
+    fw_out_tcp: String,
+    fw_out_udp: String,
+    fw_blocked_ips: String,
+    fw_dir_idx: usize,
+    fw_proto_idx: usize,
+    fw_port_input: String,
+    fw_ip_input: String,
+
     ids_suri_installed: String,
     ids_suri_state: String,
     ids_ips_state: String,
     ids_iface: String,
+    ids_warp_status: String,
+    ids_ssl_mode: String,
+    ids_c2_count: String,
+    ids_sslbl_rules: String,
+    ids_suri_rules: String,
+    ids_auto_timer: String,
     ids_banned_ips: String,
     ids_alerts_text: String,
     ids_ban_ip_input: String,
@@ -628,6 +656,12 @@ impl ClamAVEdrApp {
             wf_blacklist_count: "0".to_string(),
             wf_whitelist_count: "0".to_string(),
             wf_last_updated: "never".to_string(),
+            wf_auto_update: "inactive".to_string(),
+            wf_cat_malware: true,
+            wf_cat_c2: true,
+            wf_cat_mining: true,
+            wf_cat_ads: false,
+            wf_cat_adult: false,
             wf_custom_lists: String::new(),
             wf_domain_input: String::new(),
             af_state: "UNKNOWN".to_string(),
@@ -639,10 +673,30 @@ impl ClamAVEdrApp {
             af_port_proto_idx: 0,
             af_port_input: String::new(),
             af_offline_cmd: String::new(),
+            fw_state: "UNKNOWN".to_string(),
+            fw_block_icmp: true,
+            fw_block_ssh: true,
+            fw_default_deny: true,
+            fw_anti_portscan: true,
+            fw_in_tcp: "none".to_string(),
+            fw_in_udp: "none".to_string(),
+            fw_out_tcp: "none".to_string(),
+            fw_out_udp: "none".to_string(),
+            fw_blocked_ips: "none".to_string(),
+            fw_dir_idx: 0,
+            fw_proto_idx: 0,
+            fw_port_input: String::new(),
+            fw_ip_input: String::new(),
             ids_suri_installed: "not-installed".to_string(),
             ids_suri_state: "inactive".to_string(),
             ids_ips_state: "inactive".to_string(),
             ids_iface: "-".to_string(),
+            ids_warp_status: "not-installed".to_string(),
+            ids_ssl_mode: "Suricata-TLS-JA3-SSLBL".to_string(),
+            ids_c2_count: "0".to_string(),
+            ids_sslbl_rules: "0".to_string(),
+            ids_suri_rules: "0".to_string(),
+            ids_auto_timer: "inactive".to_string(),
             ids_banned_ips: "none".to_string(),
             ids_alerts_text: String::new(),
             ids_ban_ip_input: String::new(),
@@ -651,6 +705,7 @@ impl ClamAVEdrApp {
         app.refresh_logs();
         app.refresh_webfilter();
         app.refresh_appfilter();
+        app.refresh_firewall();
         app.refresh_ids();
         app
     }
@@ -672,6 +727,24 @@ impl ClamAVEdrApp {
             }
             if let Some(v) = kv.get("LAST_UPDATED") {
                 self.wf_last_updated = v.clone();
+            }
+            if let Some(v) = kv.get("AUTO_UPDATE") {
+                self.wf_auto_update = v.clone();
+            }
+            if let Some(cats) = kv.get("CATEGORIES") {
+                for part in cats.split(',') {
+                    if let Some((k, val)) = part.split_once(':') {
+                        let on = val == "on";
+                        match k {
+                            "malware_phishing" => self.wf_cat_malware = on,
+                            "c2_botnet" => self.wf_cat_c2 = on,
+                            "cryptomining" => self.wf_cat_mining = on,
+                            "ads_trackers" => self.wf_cat_ads = on,
+                            "adult_gambling" => self.wf_cat_adult = on,
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         if let Some(lists) = run_sync_output("clam-webfilter", &["list-custom"]) {
@@ -700,6 +773,42 @@ impl ClamAVEdrApp {
         }
     }
 
+    fn refresh_firewall(&mut self) {
+        if let Some(raw) = run_sync_output("clam-firewall", &["status"]) {
+            let kv = parse_kv_output(&raw);
+            if let Some(v) = kv.get("FIREWALL_STATE") {
+                self.fw_state = v.clone();
+            }
+            if let Some(v) = kv.get("BLOCK_ICMP") {
+                self.fw_block_icmp = v == "on";
+            }
+            if let Some(v) = kv.get("BLOCK_SSH") {
+                self.fw_block_ssh = v == "on";
+            }
+            if let Some(v) = kv.get("DEFAULT_DENY_INBOUND") {
+                self.fw_default_deny = v == "on";
+            }
+            if let Some(v) = kv.get("ANTI_PORTSCAN") {
+                self.fw_anti_portscan = v == "on";
+            }
+            if let Some(v) = kv.get("IN_TCP_PORTS") {
+                self.fw_in_tcp = v.clone();
+            }
+            if let Some(v) = kv.get("IN_UDP_PORTS") {
+                self.fw_in_udp = v.clone();
+            }
+            if let Some(v) = kv.get("OUT_TCP_PORTS") {
+                self.fw_out_tcp = v.clone();
+            }
+            if let Some(v) = kv.get("OUT_UDP_PORTS") {
+                self.fw_out_udp = v.clone();
+            }
+            if let Some(v) = kv.get("BLOCKED_IPS") {
+                self.fw_blocked_ips = v.clone();
+            }
+        }
+    }
+
     fn refresh_ids(&mut self) {
         if let Some(raw) = run_sync_output("clam-ids", &["status"]) {
             let kv = parse_kv_output(&raw);
@@ -714,6 +823,24 @@ impl ClamAVEdrApp {
             }
             if let Some(v) = kv.get("PRIMARY_IFACE") {
                 self.ids_iface = v.clone();
+            }
+            if let Some(v) = kv.get("WARP_STATUS") {
+                self.ids_warp_status = v.clone();
+            }
+            if let Some(v) = kv.get("SSL_INSPECT_MODE") {
+                self.ids_ssl_mode = v.clone();
+            }
+            if let Some(v) = kv.get("C2_IP_COUNT") {
+                self.ids_c2_count = v.clone();
+            }
+            if let Some(v) = kv.get("SSLBL_RULES") {
+                self.ids_sslbl_rules = v.clone();
+            }
+            if let Some(v) = kv.get("SURICATA_RULES") {
+                self.ids_suri_rules = v.clone();
+            }
+            if let Some(v) = kv.get("AUTO_UPDATE_TIMER") {
+                self.ids_auto_timer = v.clone();
             }
             if let Some(v) = kv.get("BANNED_IPS") {
                 self.ids_banned_ips = v.clone();
@@ -1076,6 +1203,7 @@ impl eframe::App for ClamAVEdrApp {
             self.reload_exclusions();
             self.refresh_webfilter();
             self.refresh_appfilter();
+            self.refresh_firewall();
             self.refresh_ids();
         }
 
@@ -1174,6 +1302,12 @@ impl eframe::App for ClamAVEdrApp {
                     .clicked()
                 {
                     self.refresh_appfilter();
+                }
+                if ui
+                    .selectable_value(&mut self.active_tab, Tab::Firewall, "Firewall")
+                    .clicked()
+                {
+                    self.refresh_firewall();
                 }
                 if ui
                     .selectable_value(&mut self.active_tab, Tab::IdsIps, "IDS / IPS")
@@ -1530,9 +1664,13 @@ impl eframe::App for ClamAVEdrApp {
                         ui.strong("Last Threat Feed Update:");
                         ui.monospace(&self.wf_last_updated);
                         ui.end_row();
+
+                        ui.strong("Daily Intel Auto-Update:");
+                        ui.monospace(&self.wf_auto_update);
+                        ui.end_row();
                     });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("Refresh").clicked() {
                         self.refresh_webfilter();
@@ -1553,13 +1691,64 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Update URLhaus & Phishing Feeds")).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new("Update All Feeds")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), "update".to_string()],
-                            "Updating threat feeds...",
+                            "Updating CIS threat feeds...",
                             false,
                             false,
                         );
+                    }
+                    let timer_btn = if self.wf_auto_update == "active" {
+                        "Disable Daily Auto-Update"
+                    } else {
+                        "Enable Daily Auto-Update"
+                    };
+                    let timer_arg = if self.wf_auto_update == "active" {
+                        "disable-autoupdate"
+                    } else {
+                        "enable-autoupdate"
+                    };
+                    if ui.add_enabled(!busy, egui::Button::new(timer_btn)).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), timer_arg.to_string()],
+                            "Updating daily Threat Intel timer...",
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("CIS Categories:");
+                    let cats = [
+                        ("Malware & Phishing", "malware_phishing", self.wf_cat_malware),
+                        ("Botnet C2", "c2_botnet", self.wf_cat_c2),
+                        ("Cryptomining", "cryptomining", self.wf_cat_mining),
+                        ("Ads & Trackers", "ads_trackers", self.wf_cat_ads),
+                        ("Adult & Gambling", "adult_gambling", self.wf_cat_adult),
+                    ];
+                    for (label, key, enabled) in cats {
+                        let text = if enabled {
+                            format!("[ON] {label}")
+                        } else {
+                            format!("[OFF] {label}")
+                        };
+                        if ui.add_enabled(!busy, egui::Button::new(text)).clicked() {
+                            let next = if enabled { "off" } else { "on" };
+                            self.run_privileged_command(
+                                vec![
+                                    resolve_cmd("clam-webfilter"),
+                                    "set-category".to_string(),
+                                    key.to_string(),
+                                    next.to_string(),
+                                ],
+                                &format!("Setting category {key}={next}..."),
+                                false,
+                                false,
+                            );
+                        }
                     }
                 });
 
@@ -1768,6 +1957,159 @@ impl eframe::App for ClamAVEdrApp {
                     );
                 });
             }
+            Tab::Firewall => {
+                let busy = self.task_running.load(Ordering::SeqCst);
+                egui::Grid::new("fw_stats")
+                    .striped(true)
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("CIS Endpoint Firewall:");
+                        let color = if self.fw_state == "ENABLED" {
+                            egui::Color32::from_rgb(34, 197, 94)
+                        } else {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        };
+                        ui.colored_label(color, &self.fw_state);
+                        ui.end_row();
+
+                        ui.strong("Blocked Inbound Ports (TCP / UDP):");
+                        ui.monospace(format!("{} | {}", self.fw_in_tcp, self.fw_in_udp));
+                        ui.end_row();
+
+                        ui.strong("Blocked Outbound Ports (TCP / UDP):");
+                        ui.monospace(format!("{} | {}", self.fw_out_tcp, self.fw_out_udp));
+                        ui.end_row();
+
+                        ui.strong("Blocked IPs / CIDRs:");
+                        ui.monospace(&self.fw_blocked_ips);
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_firewall();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Enable Firewall")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-firewall"), "enable".to_string()],
+                            "Enabling CIS Endpoint Firewall...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Disable Firewall")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-firewall"), "disable".to_string()],
+                            "Disabling Endpoint Firewall...",
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("CIS Rules:");
+                    let toggles = [
+                        ("Block ICMP Ping", "icmp", self.fw_block_icmp),
+                        ("Block Inbound SSH (22)", "ssh", self.fw_block_ssh),
+                        ("Default-Deny Inbound", "default-deny", self.fw_default_deny),
+                        ("Anti-Port-Scan", "anti-portscan", self.fw_anti_portscan),
+                    ];
+                    for (label, key, on) in toggles {
+                        let txt = if on {
+                            format!("[ON] {label}")
+                        } else {
+                            format!("[OFF] {label}")
+                        };
+                        if ui.add_enabled(!busy, egui::Button::new(txt)).clicked() {
+                            let next = if on { "off" } else { "on" };
+                            self.run_privileged_command(
+                                vec![resolve_cmd("clam-firewall"), "toggle".to_string(), key.to_string(), next.to_string()],
+                                &format!("Toggling {key}={next}..."),
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Custom Port:");
+                    let dirs = ["in", "out"];
+                    egui::ComboBox::from_id_salt("fw_dir")
+                        .selected_text(dirs[self.fw_dir_idx])
+                        .show_ui(ui, |ui| {
+                            for (i, d) in dirs.iter().enumerate() {
+                                ui.selectable_value(&mut self.fw_dir_idx, i, *d);
+                            }
+                        });
+                    let protos = ["tcp", "udp"];
+                    egui::ComboBox::from_id_salt("fw_proto")
+                        .selected_text(protos[self.fw_proto_idx])
+                        .show_ui(ui, |ui| {
+                            for (i, p) in protos.iter().enumerate() {
+                                ui.selectable_value(&mut self.fw_proto_idx, i, *p);
+                            }
+                        });
+                    ui.add(egui::TextEdit::singleline(&mut self.fw_port_input).desired_width(80.0));
+                    let dir = dirs[self.fw_dir_idx].to_string();
+                    let proto = protos[self.fw_proto_idx].to_string();
+                    let port = self.fw_port_input.trim().to_string();
+                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Block Port")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-firewall"), "block-port".to_string(), dir.clone(), proto.clone(), port.clone()],
+                            &format!("Blocking {dir} {proto}/{port}..."),
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Unblock Port")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-firewall"), "unblock-port".to_string(), dir.clone(), proto.clone(), port.clone()],
+                            &format!("Unblocking {dir} {proto}/{port}..."),
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("IPv4 / CIDR:");
+                    ui.add(egui::TextEdit::singleline(&mut self.fw_ip_input).desired_width(180.0));
+                    let ip = self.fw_ip_input.trim().to_string();
+                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Block IP")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-firewall"), "block-ip".to_string(), ip.clone()],
+                            &format!("Blocking IP {ip}..."),
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Unblock IP")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-firewall"), "unblock-ip".to_string(), ip.clone()],
+                            &format!("Unblocking IP {ip}..."),
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.strong("Action Output:");
+                let out = self.dash_output.lock().unwrap().clone();
+                egui::ScrollArea::vertical().id_salt("fw_out").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut out.as_str())
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
             Tab::IdsIps => {
                 let busy = self.task_running.load(Ordering::SeqCst);
                 egui::Grid::new("ids_stats")
@@ -1779,16 +2121,24 @@ impl eframe::App for ClamAVEdrApp {
                         ui.monospace(&self.ids_suri_installed);
                         ui.end_row();
 
-                        ui.strong("Suricata Engine:");
-                        ui.monospace(&self.ids_suri_state);
+                        ui.strong("Suricata Engine / IPS Watcher:");
+                        ui.monospace(format!("{} | {}", self.ids_suri_state, self.ids_ips_state));
                         ui.end_row();
 
-                        ui.strong("Active IPS Auto-Ban Watcher:");
-                        ui.monospace(&self.ids_ips_state);
+                        ui.strong("Monitored Interface / WARP:");
+                        ui.monospace(format!("{} | WARP: {}", self.ids_iface, self.ids_warp_status));
                         ui.end_row();
 
-                        ui.strong("Monitored Interface:");
-                        ui.monospace(&self.ids_iface);
+                        ui.strong("SSL/TLS Botnet Mode:");
+                        ui.monospace(&self.ids_ssl_mode);
+                        ui.end_row();
+
+                        ui.strong("Loaded Rules (ET / SSLBL-JA3):");
+                        ui.monospace(format!("{} | {}", self.ids_suri_rules, self.ids_sslbl_rules));
+                        ui.end_row();
+
+                        ui.strong("C2/DROP IP Blocklist / Auto-Update:");
+                        ui.monospace(format!("{} IPs | Timer: {}", self.ids_c2_count, self.ids_auto_timer));
                         ui.end_row();
 
                         ui.strong("Banned IPs (24h nftables):");
@@ -1796,8 +2146,8 @@ impl eframe::App for ClamAVEdrApp {
                         ui.end_row();
                     });
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Refresh").clicked() {
                         self.refresh_ids();
                     }
@@ -1825,13 +2175,24 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Update ET Open Rules")).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new("Update All C2 / SSLBL / ET Rules")).clicked() {
                         self.run_privileged_command(
-                            vec![resolve_cmd("clam-ids"), "update-rules".to_string()],
-                            "Updating Suricata ET Open rules...",
+                            vec![resolve_cmd("clam-ids"), "update-intel".to_string()],
+                            "Updating SSLBL/JA3, Feodo C2, Spamhaus DROP, & ET Open rules...",
                             false,
                             false,
                         );
+                    }
+                    if self.ids_warp_status != "not-installed" {
+                        let (wbtn, wcmd) = if self.ids_warp_status == "connected" {
+                            ("Disconnect WARP", "warp-disconnect")
+                        } else {
+                            ("Connect WARP", "warp-connect")
+                        };
+                        if ui.button(wbtn).clicked() {
+                            let _ = Command::new(resolve_cmd("clam-ids")).arg(wcmd).spawn();
+                            *self.status_bar.lock().unwrap() = format!("Executed clam-ids {wcmd}");
+                        }
                     }
                 });
 

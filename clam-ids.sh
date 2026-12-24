@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# clam-ids — Suricata Network IDS + Active nftables IPS Auto-Ban Controller
-# Threat rules: Suricata + Emerging Threats Open (BSD)
+# clam-ids — Suricata Network IDS, Hybrid TLS/JA3 Botnet Inspection, C2 Blocklist
+#            & Active nftables IPS Auto-Ban Controller (+ Cloudflare WARP aware)
+# Threat feeds: Emerging Threats Open (BSD), abuse.ch SSLBL & Feodo (CC0), Spamhaus DROP
 # ==============================================================================
 set -euo pipefail
 
 CONF_DIR="/etc/clamav-edr"
+DATA_DIR="/var/lib/clamav-edr"
+RULES_DIR="$CONF_DIR/rules"
+SSLBL_RULES="$RULES_DIR/sslblacklist.rules"
+JA3_RULES="$RULES_DIR/ja3_fingerprints.rules"
+C2_IPS_FILE="$DATA_DIR/c2-ips.txt"
 IPS_NFT="$CONF_DIR/ips.nft"
 IPS_WATCHER="/usr/local/bin/clam-ips-watcher.sh"
 IPS_SERVICE="/etc/systemd/system/clam-ips-watcher.service"
@@ -13,6 +19,12 @@ EVE_LOG="/var/log/suricata/eve.json"
 SURICATA_IFACE_ENV="$CONF_DIR/suricata-iface.env"
 NFT_TABLE="clamav_edr_ips"
 NFT_SET="banned_ips"
+C2_SET="c2_blocklist"
+
+SSLBL_URL="https://sslbl.abuse.ch/blacklist/sslblacklist.rules"
+JA3_URL="https://sslbl.abuse.ch/blacklist/ja3_fingerprints.rules"
+FEODO_URL="https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt"
+SPAMHAUS_URL="https://www.spamhaus.org/drop/drop.txt"
 
 require_root() {
     if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
@@ -21,9 +33,25 @@ require_root() {
     fi
 }
 
+warp_connection_state() {
+    if ! command -v warp-cli >/dev/null 2>&1; then
+        echo "not-installed"
+        return
+    fi
+    local out
+    out="$(warp-cli status 2>/dev/null || true)"
+    if echo "$out" | grep -qi "Connected"; then
+        echo "connected"
+    else
+        echo "disconnected"
+    fi
+}
+
 detect_primary_iface() {
     local iface=""
-    if [[ -f "$SURICATA_IFACE_ENV" ]]; then
+    if ip link show CloudflareWARP >/dev/null 2>&1 && [[ "$(warp_connection_state)" == "connected" ]]; then
+        iface="CloudflareWARP"
+    elif [[ -f "$SURICATA_IFACE_ENV" ]]; then
         iface="$(sed -n 's/^SURICATA_IFACE=//p' "$SURICATA_IFACE_ENV" | tr -d '"' | head -n1 || true)"
     fi
     if [[ -z "$iface" ]] && command -v ip >/dev/null 2>&1; then
@@ -55,7 +83,7 @@ suricata_unit_name() {
 }
 
 install_ips_watcher_files() {
-    mkdir -p "$CONF_DIR"
+    mkdir -p "$CONF_DIR" "$DATA_DIR" "$RULES_DIR"
     cat > "$IPS_WATCHER" <<'EOF'
 #!/usr/bin/env bash
 # Auto-ban external IPs with Suricata alert severity <= 2 into nftables (24h timeout)
@@ -64,6 +92,7 @@ set -u
 EVE_LOG="/var/log/suricata/eve.json"
 NFT_TABLE="clamav_edr_ips"
 NFT_SET="banned_ips"
+C2_SET="c2_blocklist"
 
 ensure_ips_table() {
     nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && return 0
@@ -74,13 +103,20 @@ table inet $NFT_TABLE {
         flags timeout
         timeout 24h
     }
+    set $C2_SET {
+        type ipv4_addr
+        flags interval
+        auto-merge
+    }
     chain input_ips {
         type filter hook input priority -10; policy accept;
         ip saddr @$NFT_SET counter drop comment "clam-ids auto-ban"
+        ip saddr @$C2_SET counter drop comment "clam-ids C2/DROP blocklist"
     }
     chain output_ips {
         type filter hook output priority -10; policy accept;
         ip daddr @$NFT_SET counter drop comment "clam-ids auto-ban"
+        ip daddr @$C2_SET counter drop comment "clam-ids C2/DROP outbound block"
     }
 }
 NFT
@@ -126,8 +162,8 @@ EOF
 
     cat > "$IPS_SERVICE" <<EOF
 [Unit]
-Description=ClamAV EDR Active IPS Watcher (Suricata -> nftables)
-After=network-online.target suricata.service
+Description=ClamAV EDR Active IPS Watcher & C2 Blocklist (Suricata -> nftables)
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -147,13 +183,20 @@ table inet $NFT_TABLE {
         flags timeout
         timeout 24h
     }
+    set $C2_SET {
+        type ipv4_addr
+        flags interval
+        auto-merge
+    }
     chain input_ips {
         type filter hook input priority -10; policy accept;
         ip saddr @$NFT_SET counter drop comment "clam-ids auto-ban"
+        ip saddr @$C2_SET counter drop comment "clam-ids C2/DROP blocklist"
     }
     chain output_ips {
         type filter hook output priority -10; policy accept;
         ip daddr @$NFT_SET counter drop comment "clam-ids auto-ban"
+        ip daddr @$C2_SET counter drop comment "clam-ids C2/DROP outbound block"
     }
 }
 EOF
@@ -161,9 +204,101 @@ EOF
 
 ensure_nft_table_loaded() {
     command -v nft >/dev/null 2>&1 || return 0
-    if ! nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+    if ! nft list table inet "$NFT_TABLE" >/dev/null 2>&1 || ! nft list set inet "$NFT_TABLE" "$C2_SET" >/dev/null 2>&1; then
         install_ips_watcher_files
+        nft delete table inet "$NFT_TABLE" 2>/dev/null || true
         nft -f "$IPS_NFT"
+    fi
+}
+
+apply_c2_ip_set() {
+    command -v nft >/dev/null 2>&1 || return 0
+    ensure_nft_table_loaded
+    nft flush set inet "$NFT_TABLE" "$C2_SET" 2>/dev/null || true
+    [[ -s "$C2_IPS_FILE" ]] || return 0
+
+    local elems tmp_nft
+    elems="$(paste -sd, "$C2_IPS_FILE")"
+    tmp_nft="$(mktemp)"
+    echo "add element inet $NFT_TABLE $C2_SET { $elems }" > "$tmp_nft"
+    nft -f "$tmp_nft"
+    rm -f "$tmp_nft"
+}
+
+sync_suricata_rules() {
+    if command -v suricata-update >/dev/null 2>&1; then
+        echo "Updating Suricata Emerging Threats Open ruleset..."
+        suricata-update || echo "Warning: suricata-update returned non-zero." >&2
+    fi
+
+    # Integrate local SSLBL + JA3 rules if Suricata rules directory exists
+    local suri_rules_file="/var/lib/suricata/rules/suricata.rules"
+    if [[ -d /var/lib/suricata/rules ]]; then
+        touch "$suri_rules_file"
+        # Append only if SIDs are not already present or maintain a dedicated include copy
+        cp -f "$SSLBL_RULES" /var/lib/suricata/rules/clamav-edr-sslbl.rules 2>/dev/null || true
+        cp -f "$JA3_RULES" /var/lib/suricata/rules/clamav-edr-ja3.rules 2>/dev/null || true
+        if [[ -f /etc/suricata/suricata.yaml ]] && ! grep -q "clamav-edr-sslbl.rules" /etc/suricata/suricata.yaml; then
+            if grep -q "suricata.rules" /etc/suricata/suricata.yaml; then
+                sed -i 's|suricata\.rules|suricata.rules\n      - clamav-edr-sslbl.rules\n      - clamav-edr-ja3.rules|' /etc/suricata/suricata.yaml || true
+            fi
+        fi
+    fi
+
+    local unit
+    unit="$(suricata_unit_name)"
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        systemctl reload-or-restart "$unit" || true
+    fi
+}
+
+cmd_update_intel() {
+    require_root
+    mkdir -p "$CONF_DIR" "$DATA_DIR" "$RULES_DIR"
+
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "Error: curl is required for Threat Intel updates." >&2
+        exit 1
+    fi
+
+    echo "Downloading abuse.ch SSLBL certificate blacklist rules..."
+    curl -fsSL --max-time 45 "$SSLBL_URL" -o "${SSLBL_RULES}.tmp" && mv "${SSLBL_RULES}.tmp" "$SSLBL_RULES" || rm -f "${SSLBL_RULES}.tmp"
+
+    echo "Downloading abuse.ch SSLBL JA3 botnet fingerprints..."
+    curl -fsSL --max-time 45 "$JA3_URL" -o "${JA3_RULES}.tmp" && mv "${JA3_RULES}.tmp" "$JA3_RULES" || rm -f "${JA3_RULES}.tmp"
+
+    echo "Downloading Feodo Tracker C2 & Spamhaus DROP IP blocklists..."
+    local tmp_ips
+    tmp_ips="$(mktemp)"
+    curl -fsSL --max-time 45 "$FEODO_URL" >> "$tmp_ips" 2>/dev/null || echo "Warning: Feodo Tracker fetch failed." >&2
+    curl -fsSL --max-time 45 "$SPAMHAUS_URL" >> "$tmp_ips" 2>/dev/null || echo "Warning: Spamhaus DROP fetch failed." >&2
+
+    awk '
+        {
+            sub(/\r$/, "");
+            sub(/[;#].*/, "");
+            gsub(/^[ \t]+|[ \t]+$/, "");
+            if ($1 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}(\/([0-9]|[12][0-9]|3[0-2]))?$/) print $1;
+        }
+    ' "$tmp_ips" | sort -u > "$C2_IPS_FILE"
+    rm -f "$tmp_ips"
+    chmod 644 "$C2_IPS_FILE"
+
+    apply_c2_ip_set
+    sync_suricata_rules
+
+    local c2_count ssl_count
+    c2_count="$(wc -l < "$C2_IPS_FILE" 2>/dev/null || echo 0)"
+    ssl_count="$(cat "$SSLBL_RULES" "$JA3_RULES" 2>/dev/null | grep -c '^alert ' || echo 0)"
+    echo "Threat Intel updated: $c2_count C2/DROP IPs active in nftables, $ssl_count TLS/JA3 rules loaded."
+}
+
+configure_suricata_iface() {
+    local iface="$1"
+    if [[ -f /etc/sysconfig/suricata ]]; then
+        sed -i "s|^OPTIONS=.*|OPTIONS=\"-i $iface --user suricata \"|" /etc/sysconfig/suricata || true
+    elif [[ -f /etc/default/suricata ]]; then
+        sed -i "s|^IFACE=.*|IFACE=$iface|" /etc/default/suricata || true
     fi
 }
 
@@ -171,14 +306,18 @@ cmd_setup() {
     require_root
     local iface
     iface="$(detect_primary_iface)"
-    mkdir -p "$CONF_DIR"
+    mkdir -p "$CONF_DIR" "$DATA_DIR" "$RULES_DIR"
     echo "SURICATA_IFACE=$iface" > "$SURICATA_IFACE_ENV"
 
+    local ostree_needs_reboot=0
     if ! command -v suricata >/dev/null 2>&1; then
         echo "Installing Suricata..."
         if command -v rpm-ostree >/dev/null 2>&1; then
-            echo "Detected rpm-ostree; installing suricata (may require reboot if first layered package, or --apply-live)..."
-            rpm-ostree install --idempotent --apply-live suricata || rpm-ostree install --idempotent suricata
+            echo "Detected rpm-ostree; installing suricata..."
+            if ! rpm-ostree install -y --idempotent --apply-live suricata 2>&1; then
+                rpm-ostree install -y --idempotent suricata || true
+                ostree_needs_reboot=1
+            fi
         elif command -v dnf >/dev/null 2>&1; then
             dnf install -y suricata
         elif command -v apt-get >/dev/null 2>&1; then
@@ -195,31 +334,40 @@ cmd_setup() {
         echo "Suricata is already installed."
     fi
 
-    # Configure Suricata interface in /etc/sysconfig/suricata or /etc/default/suricata if present
-    if [[ -f /etc/sysconfig/suricata ]]; then
-        sed -i "s/^OPTIONS=.*/OPTIONS=\"-i $iface --user suricata \"/" /etc/sysconfig/suricata || true
-    elif [[ -f /etc/default/suricata ]]; then
-        sed -i "s/^IFACE=.*/IFACE=$iface/" /etc/default/suricata || true
-    fi
-
-    if command -v suricata-update >/dev/null 2>&1; then
-        echo "Updating Suricata ET Open ruleset..."
-        suricata-update || echo "Warning: suricata-update returned non-zero." >&2
-    fi
-
+    configure_suricata_iface "$iface"
     install_ips_watcher_files
     systemctl daemon-reload
-    echo "Suricata + IPS Watcher setup complete on interface '$iface'."
+    cmd_update_intel
+
+    if (( ostree_needs_reboot == 1 )) && ! command -v suricata >/dev/null 2>&1; then
+        echo "NOTE: Suricata package has been queued in rpm-ostree; reboot to activate Suricata engine (nftables C2 blocklist & IPS watcher are already configured)."
+    else
+        echo "Suricata + Hybrid TLS/JA3 & IPS Watcher setup complete on interface '$iface'."
+    fi
 }
 
 cmd_start() {
     require_root
+    local iface
+    iface="$(detect_primary_iface)"
+    mkdir -p "$CONF_DIR"
+    echo "SURICATA_IFACE=$iface" > "$SURICATA_IFACE_ENV"
+    configure_suricata_iface "$iface"
+
+    install_ips_watcher_files
     ensure_nft_table_loaded
+    apply_c2_ip_set
+    systemctl daemon-reload
+    systemctl enable --now clam-ips-watcher.service || true
+
     local unit
     unit="$(suricata_unit_name)"
-    systemctl enable --now "$unit" || true
-    systemctl enable --now clam-ips-watcher.service || true
-    echo "Started $unit and clam-ips-watcher.service."
+    if command -v suricata >/dev/null 2>&1; then
+        systemctl enable --now "$unit" || true
+        echo "Started $unit (iface=$iface) and clam-ips-watcher.service."
+    else
+        echo "Started clam-ips-watcher.service + nftables C2 blocklist (Suricata binary awaiting reboot if newly layered)."
+    fi
 }
 
 cmd_stop() {
@@ -229,21 +377,6 @@ cmd_stop() {
     systemctl stop clam-ips-watcher.service 2>/dev/null || true
     systemctl stop "$unit" 2>/dev/null || true
     echo "Stopped $unit and clam-ips-watcher.service."
-}
-
-cmd_update_rules() {
-    require_root
-    if command -v suricata-update >/dev/null 2>&1; then
-        suricata-update
-        local unit
-        unit="$(suricata_unit_name)"
-        if systemctl is-active --quiet "$unit" 2>/dev/null; then
-            systemctl reload-or-restart "$unit" || true
-        fi
-    else
-        echo "Error: suricata-update not found. Install Suricata first." >&2
-        exit 1
-    fi
 }
 
 cmd_ban() {
@@ -281,7 +414,9 @@ list_banned_ips() {
 
 cmd_status() {
     local suri_installed="not-installed" suri_state="inactive" ips_state="inactive" iface
+    local c2_count=0 sslbl_count=0 suri_rules=0 auto_timer="inactive"
     iface="$(detect_primary_iface)"
+
     if command -v suricata >/dev/null 2>&1; then
         suri_installed="installed"
     fi
@@ -293,11 +428,27 @@ cmd_status() {
     if systemctl is-active --quiet clam-ips-watcher.service 2>/dev/null; then
         ips_state="active"
     fi
+    if [[ -f "$C2_IPS_FILE" ]]; then
+        c2_count="$(wc -l < "$C2_IPS_FILE" 2>/dev/null || echo 0)"
+    fi
+    sslbl_count="$(cat "$SSLBL_RULES" "$JA3_RULES" 2>/dev/null | grep -c '^alert ' || echo 0)"
+    if [[ -f /var/lib/suricata/rules/suricata.rules ]]; then
+        suri_rules="$(grep -c '^alert ' /var/lib/suricata/rules/suricata.rules 2>/dev/null || echo 0)"
+    fi
+    if systemctl is-active --quiet clam-intel-update.timer 2>/dev/null; then
+        auto_timer="active"
+    fi
 
     echo "SURICATA_INSTALLED=$suri_installed"
     echo "SURICATA_STATE=$suri_state"
     echo "IPS_WATCHER_STATE=$ips_state"
     echo "PRIMARY_IFACE=$iface"
+    echo "WARP_STATUS=$(warp_connection_state)"
+    echo "SSL_INSPECT_MODE=Suricata-TLS-JA3-SSLBL"
+    echo "C2_IP_COUNT=$c2_count"
+    echo "SSLBL_RULES=$sslbl_count"
+    echo "SURICATA_RULES=$suri_rules"
+    echo "AUTO_UPDATE_TIMER=$auto_timer"
     echo "BANNED_IPS=$(list_banned_ips)"
 }
 
@@ -323,14 +474,17 @@ usage() {
 Usage: clam-ids <command> [args]
 
 Commands:
-  status            Show Suricata IDS & IPS Watcher status and banned IPs
+  status            Show Suricata IDS, SSL/JA3, C2 blocklist, WARP, & IPS status
   alerts [N]        Show last N alerts from $EVE_LOG (default 50)
-  setup             Install Suricata, configure primary interface, install IPS watcher
-  start             Start Suricata IDS & clam-ips-watcher.service
+  setup             Install Suricata, configure iface, load C2/SSLBL & IPS watcher
+  start             Start Suricata IDS & clam-ips-watcher.service (+ nftables C2 set)
   stop              Stop Suricata IDS & clam-ips-watcher.service
-  update-rules      Run suricata-update and reload Suricata
+  update-intel      Update SSLBL/JA3 rules, Feodo/Spamhaus C2 IPs, and ET Open rules
+  update-rules      Alias for update-intel
   ban <ipv4>        Ban IPv4 for 24h in nftables '$NFT_SET'
   unban <ipv4>      Remove IPv4 from nftables '$NFT_SET'
+  warp-connect      Connect Cloudflare WARP (if installed)
+  warp-disconnect   Disconnect Cloudflare WARP (if installed)
 EOF
 }
 
@@ -343,9 +497,17 @@ main() {
         setup) cmd_setup ;;
         start) cmd_start ;;
         stop) cmd_stop ;;
-        update-rules) cmd_update_rules ;;
+        update-intel|update-rules) cmd_update_intel ;;
         ban) cmd_ban "${1:-}" ;;
         unban) cmd_unban "${1:-}" ;;
+        warp-connect)
+            command -v warp-cli >/dev/null 2>&1 || { echo "warp-cli not installed" >&2; exit 1; }
+            warp-cli connect
+            ;;
+        warp-disconnect)
+            command -v warp-cli >/dev/null 2>&1 || { echo "warp-cli not installed" >&2; exit 1; }
+            warp-cli disconnect
+            ;;
         -h|--help|help) usage ;;
         *) echo "Unknown command: $subcmd" >&2; usage >&2; exit 1 ;;
     esac

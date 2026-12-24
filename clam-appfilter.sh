@@ -95,11 +95,18 @@ EOF
 EOF
 
     nft -f "$RULES_NFT"
+    mkdir -p /var/lib/clamav-edr
+    touch /var/lib/clamav-edr/appfilter.enabled
+    chmod 644 /var/lib/clamav-edr/appfilter.enabled
     echo "Applied nftables table 'inet $NFT_TABLE' (offline group=$OFFLINE_GROUP gid=$gid)."
 }
 
 is_enabled() {
-    command -v nft >/dev/null 2>&1 && nft list table inet "$NFT_TABLE" >/dev/null 2>&1
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        command -v nft >/dev/null 2>&1 && nft list table inet "$NFT_TABLE" >/dev/null 2>&1
+    else
+        [[ -f /var/lib/clamav-edr/appfilter.enabled ]]
+    fi
 }
 
 join_file_csv() {
@@ -187,6 +194,7 @@ main() {
             if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
                 nft delete table inet "$NFT_TABLE"
             fi
+            rm -f /var/lib/clamav-edr/appfilter.enabled
             echo "Apps Filter disabled."
             ;;
         block-ip)
