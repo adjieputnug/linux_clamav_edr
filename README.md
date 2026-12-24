@@ -1,4 +1,4 @@
-# Linux ClamAV EDR Ultimate Edition
+# Linux ClamAV EDR
 
 Universal automated installer, uninstaller, CLI security suite, and **Native Rust Desktop Control Center + Lightweight System Tray UI** combining **ClamAV Real-Time On-Access Prevention (`fanotify`)**, **DNS/Hosts Web Filter**, **nftables Apps Filter (+ OpenSnitch integration)**, and **Suricata Network IDS + Active IPS Auto-Ban** across major Linux distributions.
 

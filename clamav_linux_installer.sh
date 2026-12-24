@@ -493,7 +493,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-# [TAHAP 8] Instalasi Command CLI, Modul Ultimate Filter/IDS, & Native Rust Desktop UI
+# [TAHAP 8] Instalasi Command CLI, Modul Filter/IDS, & Native Rust Desktop UI
 echo "[8/9] Memasang command CLI (clam-start, clam-stop, clam-status, clam-restore, clam-webfilter, clam-appfilter, clam-ids) & Rust Desktop UI..."
 
 install -m 755 "$SCRIPT_DIR/clam-start.sh" /usr/local/bin/clam-start
@@ -595,7 +595,7 @@ echo "Distro  : $DISTRO_NAME"
 echo "Status  :"
 systemctl is-active "$FRESHCLAM_SERVICE" "$CLAMD_SERVICE" "$CLAMONACC_SERVICE" clam-watcher.service clam-cleanup.timer
 echo "CLI     : clam-status | clam-start | clam-stop | clam-restore"
-echo "Ultimate: clam-webfilter | clam-appfilter | clam-ids"
+echo "Filter  : clam-webfilter | clam-appfilter | clam-ids"
 echo "GUI/Tray: clamav-edr-ui (atau menu aplikasi 'Linux ClamAV EDR')"
 echo "Karantina: $USER_HOME/clamav_quarantine (ZIP pass: infected)"
 echo "Restore  : $USER_HOME/clamav_restored"

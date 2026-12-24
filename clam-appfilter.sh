@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # clam-appfilter — Per-App Offline Isolation, IP & Port Firewall via nftables (+ OpenSnitch)
-# Part of Linux ClamAV EDR Ultimate Edition
+# Part of Linux ClamAV EDR
 # ==============================================================================
 set -euo pipefail
 

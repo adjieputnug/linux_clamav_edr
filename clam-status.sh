@@ -62,5 +62,5 @@ if command -v clam-appfilter >/dev/null 2>&1; then
 fi
 echo "----------------------------------------------------------"
 echo "Command: clam-status | clam-start | clam-stop | clam-restore"
-echo "Ultimate: clam-webfilter | clam-appfilter | clam-ids | clamav-edr-ui"
+echo "Filter  : clam-webfilter | clam-appfilter | clam-ids | clamav-edr-ui"
 echo "=========================================================="
