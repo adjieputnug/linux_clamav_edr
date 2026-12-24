@@ -256,13 +256,19 @@ install_sinkhole_ca() {
 
     if [[ ! -s "$CA_KEY" || ! -s "$CA_CRT" ]]; then
         echo "Generating Linux ClamAV EDR Sinkhole Root CA (ECDSA P-256, 10 years)..."
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -nodes -days 3650 \
-            -keyout "$CA_KEY" -out "$CA_CRT" \
-            -subj "/CN=${CA_NAME}/O=Linux ClamAV EDR" \
-            -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
-            -addext "keyUsage=critical,keyCertSign,cRLSign" \
-            >/dev/null 2>&1
+        if [[ -x /usr/local/bin/clamav-edr-ui ]]; then
+            /usr/local/bin/clamav-edr-ui --gen-ca "$CA_CRT" "$CA_KEY"
+        elif command -v clamav-edr-ui >/dev/null 2>&1; then
+            clamav-edr-ui --gen-ca "$CA_CRT" "$CA_KEY"
+        else
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -nodes -days 3650 \
+                -keyout "$CA_KEY" -out "$CA_CRT" \
+                -subj "/CN=${CA_NAME}/O=Linux ClamAV EDR" \
+                -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+                -addext "keyUsage=critical,keyCertSign,cRLSign" \
+                >/dev/null 2>&1
+        fi
         chmod 600 "$CA_KEY"
         chmod 644 "$CA_CRT"
     fi
@@ -330,7 +336,7 @@ EOF
                         chown "$uname:" "$dbdir"/cert9.db "$dbdir"/key4.db "$dbdir"/pkcs11.txt 2>/dev/null || true
                         count=$((count + 1))
                     fi
-                done < <(find "$root_dir" -maxdepth 6 -name "cert9.db" 2>/dev/null || true)
+                done < <(find "$root_dir" -maxdepth 8 -name "cert9.db" 2>/dev/null || true)
             done
         done < <(list_target_users)
         echo "Registered Sinkhole-CA into $count browser NSS certificate database(s)."
@@ -369,7 +375,7 @@ remove_sinkhole_ca() {
                     dbdir="$(dirname "$dbfile")"
                     certutil -D -d "sql:$dbdir" -n "$CA_NAME" >/dev/null 2>&1 || true
                     chown "$uname:" "$dbdir"/cert9.db "$dbdir"/key4.db 2>/dev/null || true
-                done < <(find "$root_dir" -maxdepth 6 -name "cert9.db" 2>/dev/null || true)
+                done < <(find "$root_dir" -maxdepth 8 -name "cert9.db" 2>/dev/null || true)
             done
         done < <(list_target_users)
     fi
@@ -557,6 +563,7 @@ Commands:
   enable-autoupdate             Install & enable daily Threat Intel systemd timer
   disable-autoupdate            Disable daily Threat Intel systemd timer
   setup-ca                      Generate Sinkhole-CA and trust in OS & all browsers
+  rotate-ca                     Force-rotate Sinkhole-CA and reinstall in all browsers
   renew-ca-if-needed            Auto-rotate Sinkhole-CA if within 90 days of expiry
   remove-ca                     Remove Sinkhole-CA from OS & all browser trust stores
   block <domain>                Add domain to custom blacklist
@@ -623,6 +630,11 @@ main() {
             ;;
         setup-ca)
             require_root
+            install_sinkhole_ca
+            ;;
+        rotate-ca)
+            require_root
+            rm -f "$CA_KEY" "$CA_CRT"
             install_sinkhole_ca
             ;;
         renew-ca-if-needed)

@@ -1,6 +1,6 @@
 [package]
 name = "clamav-edr-ui"
-version = "2.5.0"
+version = "2.5.1"
 edition = "2021"
 license = "MIT"
 description = "Lightweight native Rust UI & System Tray for Linux ClamAV EDR"
@@ -11,6 +11,7 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "tok
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio", "pollster"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring", "x509-parser"] }
+time = "0.3"
 
 [profile.release]
 opt-level = "z"
