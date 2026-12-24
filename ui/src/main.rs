@@ -503,6 +503,7 @@ enum Tab {
     Scanner,
     Quarantine,
     Logs,
+    About,
     Exclusions,
     WebFilter,
     AppsFilter,
@@ -595,6 +596,7 @@ struct ClamAVEdrApp {
     ids_c2_count: String,
     ids_sslbl_rules: String,
     ids_suri_rules: String,
+    ids_last_updated: String,
     ids_auto_timer: String,
     ids_banned_ips: String,
     ids_alerts_text: String,
@@ -724,6 +726,7 @@ impl ClamAVEdrApp {
             ids_c2_count: "0".to_string(),
             ids_sslbl_rules: "0".to_string(),
             ids_suri_rules: "0".to_string(),
+            ids_last_updated: "never".to_string(),
             ids_auto_timer: "inactive".to_string(),
             ids_banned_ips: "none".to_string(),
             ids_alerts_text: String::new(),
@@ -866,6 +869,9 @@ impl ClamAVEdrApp {
             }
             if let Some(v) = kv.get("SURICATA_RULES") {
                 self.ids_suri_rules = v.clone();
+            }
+            if let Some(v) = kv.get("LAST_UPDATED") {
+                self.ids_last_updated = v.clone();
             }
             if let Some(v) = kv.get("AUTO_UPDATE_TIMER") {
                 self.ids_auto_timer = v.clone();
@@ -1343,6 +1349,7 @@ impl eframe::App for ClamAVEdrApp {
                     self.load_quarantine_list();
                 }
                 ui.selectable_value(&mut self.active_tab, Tab::Logs, "Live Logs");
+                ui.selectable_value(&mut self.active_tab, Tab::About, "About");
             });
             ui.add_space(2.0);
         });
@@ -2218,6 +2225,10 @@ impl eframe::App for ClamAVEdrApp {
                         ui.monospace(format!("{} IPs | Timer: {}", self.ids_c2_count, self.ids_auto_timer));
                         ui.end_row();
 
+                        ui.strong("Last Signature / Intel Update:");
+                        ui.monospace(&self.ids_last_updated);
+                        ui.end_row();
+
                         ui.strong("Banned IPs (24h nftables):");
                         ui.monospace(&self.ids_banned_ips);
                         ui.end_row();
@@ -2256,6 +2267,19 @@ impl eframe::App for ClamAVEdrApp {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-ids"), "update-intel".to_string()],
                             "Updating SSLBL/JA3, Feodo C2, Spamhaus DROP, & ET Open rules...",
+                            false,
+                            false,
+                        );
+                    }
+                    let (timer_arg, timer_btn) = if self.ids_auto_timer == "active" {
+                        ("disable-autoupdate", btn_danger("Disable Daily Auto-Update"))
+                    } else {
+                        ("enable-autoupdate", btn_success("Enable Daily Auto-Update"))
+                    };
+                    if ui.add_enabled(!busy, timer_btn).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-ids"), timer_arg.to_string()],
+                            "Updating daily IDS/IPS signature auto-update timer...",
                             false,
                             false,
                         );
@@ -2309,6 +2333,82 @@ impl eframe::App for ClamAVEdrApp {
                             .desired_width(f32::INFINITY)
                             .font(egui::TextStyle::Monospace),
                     );
+                });
+            }
+            Tab::About => {
+                ui.heading("Linux ClamAV EDR");
+                ui.label("Universal real-time on-access antivirus, web/apps filter, endpoint firewall, and Suricata IDS/IPS control center.");
+                ui.add_space(8.0);
+
+                egui::Grid::new("about_meta")
+                    .striped(true)
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("Release Version:");
+                        ui.monospace(format!("v{}", env!("CARGO_PKG_VERSION")));
+                        ui.end_row();
+
+                        ui.strong("Author:");
+                        ui.monospace("@adjieputnug");
+                        ui.end_row();
+
+                        ui.strong("License:");
+                        ui.monospace("MIT License");
+                        ui.end_row();
+
+                        ui.strong("GitHub Repository:");
+                        ui.hyperlink("https://github.com/adjieputnug/linux_clamav_edr");
+                        ui.end_row();
+
+                        ui.strong("Releases Page:");
+                        ui.hyperlink("https://github.com/adjieputnug/linux_clamav_edr/releases");
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.strong("Upstream References & Licenses:");
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical().id_salt("about_refs").show(ui, |ui| {
+                    egui::Grid::new("about_ref_grid")
+                        .striped(true)
+                        .num_columns(3)
+                        .spacing([16.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.strong("Project / Feed");
+                            ui.strong("Reference URL");
+                            ui.strong("License");
+                            ui.end_row();
+
+                            let refs = [
+                                ("ClamAV (Cisco Talos)", "https://www.clamav.net/", "GPL-2.0"),
+                                ("egui / eframe", "https://github.com/emilk/egui", "MIT / Apache-2.0"),
+                                ("ksni (StatusNotifierItem)", "https://github.com/iovxw/ksni", "MIT / Apache-2.0"),
+                                ("rfd (Rusty File Dialogs)", "https://github.com/PolyMeilex/rfd", "MIT"),
+                                ("nftables (Netfilter)", "https://netfilter.org/projects/nftables/", "GPL-2.0"),
+                                ("Suricata (OISF)", "https://suricata.io/", "GPL-2.0"),
+                                ("Emerging Threats Open", "https://rules.emergingthreats.net/", "BSD"),
+                                ("abuse.ch Feodo & SSLBL", "https://abuse.ch/", "CC0 1.0"),
+                                ("Malware-Filter Mirrors", "https://gitlab.com/malware-filter/urlhaus-filter", "MIT"),
+                                ("Phishing Army", "https://phishing.army/", "MPL-2.0"),
+                                ("Spamhaus DROP", "https://www.spamhaus.org/blocklists/do-not-route-or-peer/", "Public Threat Feed"),
+                                ("Firebog / RPiList", "https://v.firebog.net/", "Community Open Feed"),
+                                ("NoCoin", "https://github.com/hoshsadiq/adblock-nocoin-list", "MIT"),
+                                ("StevenBlack Hosts", "https://github.com/StevenBlack/hosts", "MIT"),
+                                ("OpenSnitch (Optional)", "https://github.com/evilsocket/opensnitch", "GPL-3.0"),
+                                ("Cloudflare WARP CLI", "https://developers.cloudflare.com/warp-client/", "Proprietary Client"),
+                                ("Info-ZIP (zip/unzip)", "https://infozip.sourceforge.net/", "Info-ZIP License"),
+                                ("libnotify (notify-send)", "https://gitlab.gnome.org/GNOME/libnotify", "LGPL-2.1"),
+                            ];
+
+                            for (name, url, lic) in refs {
+                                ui.label(name);
+                                ui.hyperlink(url);
+                                ui.monospace(lic);
+                                ui.end_row();
+                            }
+                        });
                 });
             }
         });

@@ -12,6 +12,9 @@ RULES_DIR="$CONF_DIR/rules"
 SSLBL_RULES="$RULES_DIR/sslblacklist.rules"
 JA3_RULES="$RULES_DIR/ja3_fingerprints.rules"
 C2_IPS_FILE="$DATA_DIR/c2-ips.txt"
+META_FILE="$DATA_DIR/ids-intel.meta"
+INTEL_SERVICE="/etc/systemd/system/clam-intel-update.service"
+INTEL_TIMER="/etc/systemd/system/clam-intel-update.timer"
 IPS_NFT="$CONF_DIR/ips.nft"
 IPS_WATCHER="/usr/local/bin/clam-ips-watcher.sh"
 IPS_SERVICE="/etc/systemd/system/clam-ips-watcher.service"
@@ -287,10 +290,54 @@ cmd_update_intel() {
     apply_c2_ip_set
     sync_suricata_rules
 
+    if [[ -r /var/lib/suricata/rules/suricata.rules ]]; then
+        (grep -c '^alert ' /var/lib/suricata/rules/suricata.rules 2>/dev/null || true) > "$DATA_DIR/suricata-rules.count"
+        chmod 644 "$DATA_DIR/suricata-rules.count"
+    fi
+
+    date '+%Y-%m-%d %H:%M:%S' > "$META_FILE"
+    chmod 644 "$META_FILE"
+
     local c2_count ssl_count
     c2_count="$(wc -l < "$C2_IPS_FILE" 2>/dev/null || echo 0)"
     ssl_count="$(cat "$SSLBL_RULES" "$JA3_RULES" 2>/dev/null | grep -c '^alert ' || echo 0)"
     echo "Threat Intel updated: $c2_count C2/DROP IPs active in nftables, $ssl_count TLS/JA3 rules loaded."
+}
+
+install_autoupdate_timer() {
+    local wf_bin="/usr/local/bin/clam-webfilter"
+    local ids_bin="/usr/local/bin/clam-ids"
+    cat > "$INTEL_SERVICE" <<EOF
+[Unit]
+Description=Linux ClamAV EDR Daily Threat Intel & Signature Updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash -c 'if [ -x $wf_bin ] && ($wf_bin status | grep -q "STATE=ENABLED"); then $wf_bin update; fi; if [ -x $ids_bin ]; then $ids_bin update-intel; fi'
+EOF
+
+    cat > "$INTEL_TIMER" <<'EOF'
+[Unit]
+Description=Daily Threat Intel & IDS Signature Auto-Update Timer for Linux ClamAV EDR
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now clam-intel-update.timer
+    echo "Enabled daily IDS/IPS & Threat Intel auto-update timer (clam-intel-update.timer)."
+}
+
+disable_autoupdate_timer() {
+    systemctl disable --now clam-intel-update.timer 2>/dev/null || true
+    echo "Disabled daily IDS/IPS & Threat Intel auto-update timer."
 }
 
 configure_suricata_iface() {
@@ -414,7 +461,7 @@ list_banned_ips() {
 
 cmd_status() {
     local suri_installed="not-installed" suri_state="inactive" ips_state="inactive" iface
-    local c2_count=0 sslbl_count=0 suri_rules=0 auto_timer="inactive"
+    local c2_count=0 sslbl_count=0 suri_rules=0 auto_timer="inactive" last_updated="never"
     iface="$(detect_primary_iface)"
 
     if command -v suricata >/dev/null 2>&1; then
@@ -432,11 +479,16 @@ cmd_status() {
         c2_count="$(wc -l < "$C2_IPS_FILE" 2>/dev/null || echo 0)"
     fi
     sslbl_count="$(cat "$SSLBL_RULES" "$JA3_RULES" 2>/dev/null | grep -c '^alert ' || echo 0)"
-    if [[ -f /var/lib/suricata/rules/suricata.rules ]]; then
+    if [[ -r /var/lib/suricata/rules/suricata.rules ]]; then
         suri_rules="$(grep -c '^alert ' /var/lib/suricata/rules/suricata.rules 2>/dev/null || echo 0)"
+    elif [[ -r "$DATA_DIR/suricata-rules.count" ]]; then
+        suri_rules="$(cat "$DATA_DIR/suricata-rules.count" 2>/dev/null || echo 0)"
     fi
     if systemctl is-active --quiet clam-intel-update.timer 2>/dev/null; then
         auto_timer="active"
+    fi
+    if [[ -f "$META_FILE" ]]; then
+        last_updated="$(cat "$META_FILE" 2>/dev/null || echo never)"
     fi
 
     echo "SURICATA_INSTALLED=$suri_installed"
@@ -448,6 +500,7 @@ cmd_status() {
     echo "C2_IP_COUNT=$c2_count"
     echo "SSLBL_RULES=$sslbl_count"
     echo "SURICATA_RULES=$suri_rules"
+    echo "LAST_UPDATED=$last_updated"
     echo "AUTO_UPDATE_TIMER=$auto_timer"
     echo "BANNED_IPS=$(list_banned_ips)"
 }
@@ -479,8 +532,10 @@ Commands:
   setup             Install Suricata, configure iface, load C2/SSLBL & IPS watcher
   start             Start Suricata IDS & clam-ips-watcher.service (+ nftables C2 set)
   stop              Stop Suricata IDS & clam-ips-watcher.service
-  update-intel      Update SSLBL/JA3 rules, Feodo/Spamhaus C2 IPs, and ET Open rules
-  update-rules      Alias for update-intel
+  update-intel       Update SSLBL/JA3 rules, Feodo/Spamhaus C2 IPs, and ET Open rules
+  update-rules       Alias for update-intel
+  enable-autoupdate  Enable daily IDS/IPS & Threat Intel auto-update timer
+  disable-autoupdate Disable daily IDS/IPS & Threat Intel auto-update timer
   ban <ipv4>        Ban IPv4 for 24h in nftables '$NFT_SET'
   unban <ipv4>      Remove IPv4 from nftables '$NFT_SET'
   warp-connect      Connect Cloudflare WARP (if installed)
@@ -498,6 +553,14 @@ main() {
         start) cmd_start ;;
         stop) cmd_stop ;;
         update-intel|update-rules) cmd_update_intel ;;
+        enable-autoupdate)
+            require_root
+            install_autoupdate_timer
+            ;;
+        disable-autoupdate)
+            require_root
+            disable_autoupdate_timer
+            ;;
         ban) cmd_ban "${1:-}" ;;
         unban) cmd_unban "${1:-}" ;;
         warp-connect)
