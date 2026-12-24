@@ -96,6 +96,7 @@ pkill -9 -x "freshclam" 2>/dev/null || true
 echo "[2/7] Menghapus unit systemd custom, sandbox override, Web Filter hosts, & nftables..."
 if command -v clam-webfilter >/dev/null 2>&1; then
     clam-webfilter disable 2>/dev/null || true
+    clam-webfilter remove-ca 2>/dev/null || true
 fi
 if [ -f /etc/hosts ] && grep -qF "# >>> CLAMAV-EDR-WEBFILTER BEGIN >>>" /etc/hosts; then
     awk '

@@ -16,6 +16,9 @@ INTEL_SERVICE="/etc/systemd/system/clam-intel-update.service"
 INTEL_TIMER="/etc/systemd/system/clam-intel-update.timer"
 BLOCKPAGE_UNIT="clam-blockpage.service"
 BLOCKPAGE_SERVICE="/etc/systemd/system/$BLOCKPAGE_UNIT"
+CA_KEY="/etc/clamav-edr/sinkhole-ca.key"
+CA_CRT="/etc/clamav-edr/sinkhole-ca.crt"
+CA_NAME="Linux ClamAV EDR Sinkhole CA"
 SINKHOLE_IP="127.0.0.2"
 HOSTS_FILE="/etc/hosts"
 BEGIN_MARKER="# >>> CLAMAV-EDR-WEBFILTER BEGIN >>>"
@@ -211,7 +214,7 @@ ensure_blockpage_service() {
 
     cat > "$BLOCKPAGE_SERVICE" <<EOF
 [Unit]
-Description=Linux ClamAV EDR Local Web Filter Block Page Server (127.0.0.2:80)
+Description=Linux ClamAV EDR Local Web Filter Block Page Server (127.0.0.2:80/443)
 After=network.target
 
 [Service]
@@ -227,8 +230,159 @@ EOF
     systemctl enable --now "$BLOCKPAGE_UNIT" >/dev/null 2>&1 || true
 }
 
+list_target_users() {
+    {
+        awk -F: '$3 >= 1000 && $3 < 65534 && $6 ~ "^/" {print $1 ":" $6}' /etc/passwd
+        if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+            local shome
+            shome="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+            [[ -n "$shome" ]] && echo "${SUDO_USER}:${shome}"
+        fi
+        if [[ -n "${PKEXEC_UID:-}" ]]; then
+            local puser phome
+            puser="$(getent passwd "$PKEXEC_UID" | cut -d: -f1 || true)"
+            phome="$(getent passwd "$PKEXEC_UID" | cut -d: -f6 || true)"
+            [[ -n "$puser" && -n "$phome" ]] && echo "${puser}:${phome}"
+        fi
+    } | sort -u
+}
+
+install_sinkhole_ca() {
+    ensure_dirs
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo "Warning: openssl not found; skipping Sinkhole-CA generation." >&2
+        return 0
+    fi
+
+    if [[ ! -s "$CA_KEY" || ! -s "$CA_CRT" ]]; then
+        echo "Generating Linux ClamAV EDR Sinkhole Root CA (ECDSA P-256, 10 years)..."
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -nodes -days 3650 \
+            -keyout "$CA_KEY" -out "$CA_CRT" \
+            -subj "/CN=${CA_NAME}/O=Linux ClamAV EDR" \
+            -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            >/dev/null 2>&1
+        chmod 600 "$CA_KEY"
+        chmod 644 "$CA_CRT"
+    fi
+
+    # 1. OS System Trust Store
+    if command -v update-ca-trust >/dev/null 2>&1 && [[ -d /etc/pki/ca-trust/source/anchors ]]; then
+        cp -f "$CA_CRT" /etc/pki/ca-trust/source/anchors/clamav-edr-sinkhole-ca.crt
+        chmod 644 /etc/pki/ca-trust/source/anchors/clamav-edr-sinkhole-ca.crt
+        update-ca-trust extract
+        echo "Installed Sinkhole-CA into OS trust store (update-ca-trust)."
+    elif command -v update-ca-certificates >/dev/null 2>&1; then
+        if [[ -d /etc/pki/trust/anchors ]]; then
+            cp -f "$CA_CRT" /etc/pki/trust/anchors/clamav-edr-sinkhole-ca.crt
+            chmod 644 /etc/pki/trust/anchors/clamav-edr-sinkhole-ca.crt
+        else
+            mkdir -p /usr/local/share/ca-certificates
+            cp -f "$CA_CRT" /usr/local/share/ca-certificates/clamav-edr-sinkhole-ca.crt
+            chmod 644 /usr/local/share/ca-certificates/clamav-edr-sinkhole-ca.crt
+        fi
+        update-ca-certificates >/dev/null 2>&1 || true
+        echo "Installed Sinkhole-CA into OS trust store (update-ca-certificates)."
+    elif command -v trust >/dev/null 2>&1; then
+        trust anchor "$CA_CRT" >/dev/null 2>&1 || true
+        echo "Installed Sinkhole-CA into OS trust store (p11-kit trust anchor)."
+    fi
+
+    # 2. Firefox / Gecko Enterprise Policy
+    if [[ ! -f /etc/firefox/policies/policies.json ]] || grep -q "sinkhole-ca.crt" /etc/firefox/policies/policies.json 2>/dev/null; then
+        mkdir -p /etc/firefox/policies
+        cat > /etc/firefox/policies/policies.json <<'EOF'
+{
+  "policies": {
+    "Certificates": {
+      "ImportEnterpriseRoots": true,
+      "Install": ["/etc/clamav-edr/sinkhole-ca.crt"]
+    }
+  }
+}
+EOF
+        chmod 644 /etc/firefox/policies/policies.json
+        echo "Configured Firefox enterprise certificate policy (/etc/firefox/policies/policies.json)."
+    fi
+
+    # 3. User Browser NSS Databases (Chrome, Chromium, Brave, Edge, Vivaldi, Firefox, LibreWolf, Zen, Flatpak)
+    if command -v certutil >/dev/null 2>&1; then
+        local count=0 entry uname uhome dbfile dbdir
+        while IFS= read -r entry; do
+            [[ -n "$entry" ]] || continue
+            uname="${entry%%:*}"
+            uhome="${entry#*:}"
+            [[ -d "$uhome" ]] || continue
+
+            if [[ ! -f "$uhome/.pki/nssdb/cert9.db" ]]; then
+                mkdir -p "$uhome/.pki/nssdb"
+                certutil -N --empty-password -d "sql:$uhome/.pki/nssdb" >/dev/null 2>&1 || true
+                chown -R "$uname:" "$uhome/.pki" 2>/dev/null || true
+            fi
+
+            for root_dir in "$uhome/.pki" "$uhome/.mozilla" "$uhome/.librewolf" "$uhome/.zen" "$uhome/.var/app"; do
+                [[ -d "$root_dir" ]] || continue
+                while IFS= read -r dbfile; do
+                    dbdir="$(dirname "$dbfile")"
+                    certutil -D -d "sql:$dbdir" -n "$CA_NAME" >/dev/null 2>&1 || true
+                    if certutil -A -d "sql:$dbdir" -t "CT,C,C" -n "$CA_NAME" -i "$CA_CRT" >/dev/null 2>&1; then
+                        chown "$uname:" "$dbdir"/cert9.db "$dbdir"/key4.db "$dbdir"/pkcs11.txt 2>/dev/null || true
+                        count=$((count + 1))
+                    fi
+                done < <(find "$root_dir" -maxdepth 6 -name "cert9.db" 2>/dev/null || true)
+            done
+        done < <(list_target_users)
+        echo "Registered Sinkhole-CA into $count browser NSS certificate database(s)."
+    else
+        echo "Warning: certutil (nss-tools/libnss3-tools) not installed; Chromium/Flatpak browser NSS stores skipped." >&2
+    fi
+
+    if systemctl is-active --quiet "$BLOCKPAGE_UNIT" 2>/dev/null; then
+        systemctl restart "$BLOCKPAGE_UNIT" || true
+    fi
+}
+
+remove_sinkhole_ca() {
+    rm -f /etc/pki/ca-trust/source/anchors/clamav-edr-sinkhole-ca.crt
+    rm -f /usr/local/share/ca-certificates/clamav-edr-sinkhole-ca.crt
+    rm -f /etc/pki/trust/anchors/clamav-edr-sinkhole-ca.crt
+    command -v update-ca-trust >/dev/null 2>&1 && update-ca-trust extract >/dev/null 2>&1 || true
+    command -v update-ca-certificates >/dev/null 2>&1 && update-ca-certificates --fresh >/dev/null 2>&1 || true
+    if [[ -f "$CA_CRT" ]] && command -v trust >/dev/null 2>&1; then
+        trust anchor --remove "$CA_CRT" >/dev/null 2>&1 || true
+    fi
+
+    if [[ -f /etc/firefox/policies/policies.json ]] && grep -q "sinkhole-ca.crt" /etc/firefox/policies/policies.json 2>/dev/null; then
+        rm -f /etc/firefox/policies/policies.json
+    fi
+
+    if command -v certutil >/dev/null 2>&1; then
+        local entry uname uhome dbfile dbdir
+        while IFS= read -r entry; do
+            [[ -n "$entry" ]] || continue
+            uname="${entry%%:*}"
+            uhome="${entry#*:}"
+            for root_dir in "$uhome/.pki" "$uhome/.mozilla" "$uhome/.librewolf" "$uhome/.zen" "$uhome/.var/app"; do
+                [[ -d "$root_dir" ]] || continue
+                while IFS= read -r dbfile; do
+                    dbdir="$(dirname "$dbfile")"
+                    certutil -D -d "sql:$dbdir" -n "$CA_NAME" >/dev/null 2>&1 || true
+                    chown "$uname:" "$dbdir"/cert9.db "$dbdir"/key4.db 2>/dev/null || true
+                done < <(find "$root_dir" -maxdepth 6 -name "cert9.db" 2>/dev/null || true)
+            done
+        done < <(list_target_users)
+    fi
+
+    rm -f "$CA_KEY" "$CA_CRT"
+    echo "Removed Sinkhole-CA from OS trust store and browser NSS databases."
+}
+
 apply_hosts_block() {
     ensure_dirs
+    if [[ ! -s "$CA_KEY" || ! -s "$CA_CRT" ]]; then
+        install_sinkhole_ca
+    fi
     if [[ ! -s "$FEED_CACHE" ]]; then
         fetch_feeds || touch "$FEED_CACHE"
     fi
@@ -276,18 +430,36 @@ is_enabled() {
     [[ -f "$HOSTS_FILE" ]] && grep -qF "$BEGIN_MARKER" "$HOSTS_FILE"
 }
 
+renew_sinkhole_ca_if_needed() {
+    if [[ ! -s "$CA_CRT" || ! -s "$CA_KEY" ]]; then
+        install_sinkhole_ca
+        return 0
+    fi
+    if ! command -v openssl >/dev/null 2>&1; then
+        return 0
+    fi
+    # Auto-rotate if expiring within 90 days (7776000 seconds)
+    if ! openssl x509 -checkend 7776000 -noout -in "$CA_CRT" >/dev/null 2>&1; then
+        echo "Sinkhole-CA is within 90 days of expiry; rotating a fresh 10-year CA..."
+        rm -f "$CA_KEY" "$CA_CRT"
+        install_sinkhole_ca
+    else
+        echo "Sinkhole-CA validity check OK (more than 90 days remaining)."
+    fi
+}
+
 install_autoupdate_timer() {
     local wf_bin="/usr/local/bin/clam-webfilter"
     local ids_bin="/usr/local/bin/clam-ids"
     cat > "$INTEL_SERVICE" <<EOF
 [Unit]
-Description=Linux ClamAV EDR Daily Threat Intel & C2 Signature Updater
+Description=Linux ClamAV EDR Daily Threat Intel, C2 Signatures & Sinkhole-CA Updater
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env bash -c 'if [ -x $wf_bin ] && ($wf_bin status | grep -q "STATE=ENABLED"); then $wf_bin update; fi; if [ -x $ids_bin ]; then $ids_bin update-intel; fi'
+ExecStart=/usr/bin/env bash -c 'if [ -x $wf_bin ]; then if $wf_bin status | grep -q "STATE=ENABLED"; then $wf_bin update; fi; $wf_bin renew-ca-if-needed; fi; if [ -x $ids_bin ]; then $ids_bin update-intel; fi'
 EOF
 
     cat > "$INTEL_TIMER" <<'EOF'
@@ -341,6 +513,14 @@ cmd_status() {
         auto_up="active"
     fi
 
+    local ca_state="not-installed" ca_expires="none"
+    if [[ -s "$CA_CRT" && -s "$CA_KEY" ]]; then
+        ca_state="installed"
+        if command -v openssl >/dev/null 2>&1; then
+            ca_expires="$(openssl x509 -enddate -noout -in "$CA_CRT" 2>/dev/null | sed 's/^notAfter=//' || echo unknown)"
+        fi
+    fi
+
     echo "STATE=$state"
     echo "BLOCKED_DOMAINS=$blocked"
     echo "CUSTOM_BLACKLIST=$custom_bl"
@@ -348,6 +528,8 @@ cmd_status() {
     echo "LAST_UPDATED=$last_updated"
     echo "CATEGORIES=malware_phishing:$(bit_state "$malware_phishing"),c2_botnet:$(bit_state "$c2_botnet"),cryptomining:$(bit_state "$cryptomining"),ads_trackers:$(bit_state "$ads_trackers"),adult_gambling:$(bit_state "$adult_gambling")"
     echo "AUTO_UPDATE=$auto_up"
+    echo "SINKHOLE_CA=$ca_state"
+    echo "CA_EXPIRES=$ca_expires"
 }
 
 cmd_list_custom() {
@@ -374,6 +556,9 @@ Commands:
   set-category <cat> <on|off>   Toggle category (malware_phishing|c2_botnet|cryptomining|ads_trackers|adult_gambling)
   enable-autoupdate             Install & enable daily Threat Intel systemd timer
   disable-autoupdate            Disable daily Threat Intel systemd timer
+  setup-ca                      Generate Sinkhole-CA and trust in OS & all browsers
+  renew-ca-if-needed            Auto-rotate Sinkhole-CA if within 90 days of expiry
+  remove-ca                     Remove Sinkhole-CA from OS & all browser trust stores
   block <domain>                Add domain to custom blacklist
   unblock <domain>              Remove domain from custom blacklist
   allow <domain>                Add domain to custom whitelist
@@ -435,6 +620,18 @@ main() {
         disable-autoupdate)
             require_root
             disable_autoupdate_timer
+            ;;
+        setup-ca)
+            require_root
+            install_sinkhole_ca
+            ;;
+        renew-ca-if-needed)
+            require_root
+            renew_sinkhole_ca_if_needed
+            ;;
+        remove-ca)
+            require_root
+            remove_sinkhole_ca
             ;;
         block)
             require_root

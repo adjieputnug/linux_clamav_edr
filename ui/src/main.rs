@@ -3,7 +3,7 @@ use ksni::blocking::TrayMethods;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -595,8 +595,7 @@ fn lookup_block_reason(domain: &str) -> (&'static str, &'static str, &'static st
     )
 }
 
-fn handle_blockpage_client(mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+fn handle_blockpage_client<S: Read + Write>(mut stream: S, scheme: &str) {
     let mut buf = [0u8; 4096];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
@@ -649,9 +648,9 @@ fn handle_blockpage_client(mut stream: TcpStream) {
 
     let target_domain = query_domain.unwrap_or_else(|| host.clone());
     let full_url = if path_only == "/" {
-        format!("http://{target_domain}/")
+        format!("{scheme}://{target_domain}/")
     } else {
-        format!("http://{target_domain}{path_only}")
+        format!("{scheme}://{target_domain}{path_only}")
     };
 
     let (category, reference, reason) = lookup_block_reason(&target_domain);
@@ -743,7 +742,126 @@ fn handle_blockpage_client(mut stream: TcpStream) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
+struct SinkholeCertResolver {
+    ca_crt_pem: String,
+    ca_key_pem: String,
+    cache: Mutex<std::collections::HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
+}
+
+impl std::fmt::Debug for SinkholeCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SinkholeCertResolver").finish()
+    }
+}
+
+impl SinkholeCertResolver {
+    fn new(ca_crt_pem: String, ca_key_pem: String) -> Self {
+        Self {
+            ca_crt_pem,
+            ca_key_pem,
+            cache: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn issue_for_host(&self, sni: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let host = if sni.trim().is_empty() {
+            "localhost".to_string()
+        } else {
+            sni.trim().to_ascii_lowercase()
+        };
+
+        {
+            let guard = self.cache.lock().unwrap();
+            if let Some(cached) = guard.get(&host) {
+                return Some(Arc::clone(cached));
+            }
+        }
+
+        let ca_key = rcgen::KeyPair::from_pem(&self.ca_key_pem).ok()?;
+        let ca_params = rcgen::CertificateParams::from_ca_cert_pem(&self.ca_crt_pem).ok()?;
+        let ca_cert = ca_params.self_signed(&ca_key).ok()?;
+
+        let mut sans = vec![host.clone()];
+        if let Some(bare) = host.strip_prefix("www.") {
+            sans.push(bare.to_string());
+        } else if host.contains('.') && !host.starts_with("127.") {
+            sans.push(format!("www.{host}"));
+        }
+
+        let mut params = rcgen::CertificateParams::new(sans).ok()?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, host.clone());
+
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).ok()?;
+        let leaf_cert = params.signed_by(&leaf_key, &ca_cert, &ca_key).ok()?;
+
+        let cert_der = rustls::pki_types::CertificateDer::from(leaf_cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+        );
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der).ok()?;
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(vec![cert_der], signing_key));
+
+        let mut guard = self.cache.lock().unwrap();
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(host, Arc::clone(&certified));
+        Some(certified)
+    }
+}
+
+impl rustls::server::ResolvesServerCert for SinkholeCertResolver {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let sni = client_hello.server_name().unwrap_or("localhost");
+        self.issue_for_host(sni)
+    }
+}
+
+#[allow(deprecated)]
+fn spawn_https_blockpage() {
+    let ca_crt_path = "/etc/clamav-edr/sinkhole-ca.crt";
+    let ca_key_path = "/etc/clamav-edr/sinkhole-ca.key";
+    let (Ok(ca_crt), Ok(ca_key)) = (fs::read_to_string(ca_crt_path), fs::read_to_string(ca_key_path)) else {
+        return;
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let resolver = Arc::new(SinkholeCertResolver::new(ca_crt, ca_key));
+    let mut cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls_cfg = Arc::new(cfg);
+
+    thread::spawn(move || {
+        let listener = match TcpListener::bind("127.0.0.2:443") {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Warning: could not bind HTTPS block page on 127.0.0.2:443: {e}");
+                return;
+            }
+        };
+        for stream in listener.incoming().flatten() {
+            let cfg_clone = Arc::clone(&tls_cfg);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                if let Ok(conn) = rustls::ServerConnection::new(cfg_clone) {
+                    let tls_stream = rustls::StreamOwned::new(conn, stream);
+                    handle_blockpage_client(tls_stream, "https");
+                }
+            });
+        }
+    });
+}
+
 fn run_blockpage_mode() {
+    spawn_https_blockpage();
     let listener = match TcpListener::bind("127.0.0.2:80") {
         Ok(l) => l,
         Err(e) => {
@@ -752,7 +870,10 @@ fn run_blockpage_mode() {
         }
     };
     for stream in listener.incoming().flatten() {
-        thread::spawn(move || handle_blockpage_client(stream));
+        thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            handle_blockpage_client(stream, "http");
+        });
     }
 }
 
@@ -813,6 +934,8 @@ struct ClamAVEdrApp {
     wf_whitelist_count: String,
     wf_last_updated: String,
     wf_auto_update: String,
+    wf_sinkhole_ca: String,
+    wf_ca_expires: String,
     wf_cat_malware: bool,
     wf_cat_c2: bool,
     wf_cat_mining: bool,
@@ -946,6 +1069,8 @@ impl ClamAVEdrApp {
             wf_whitelist_count: "0".to_string(),
             wf_last_updated: "never".to_string(),
             wf_auto_update: "inactive".to_string(),
+            wf_sinkhole_ca: "not-installed".to_string(),
+            wf_ca_expires: "-".to_string(),
             wf_cat_malware: true,
             wf_cat_c2: true,
             wf_cat_mining: true,
@@ -1020,6 +1145,12 @@ impl ClamAVEdrApp {
             }
             if let Some(v) = kv.get("AUTO_UPDATE") {
                 self.wf_auto_update = v.clone();
+            }
+            if let Some(v) = kv.get("SINKHOLE_CA") {
+                self.wf_sinkhole_ca = v.clone();
+            }
+            if let Some(v) = kv.get("CA_EXPIRES") {
+                self.wf_ca_expires = v.clone();
             }
             if let Some(cats) = kv.get("CATEGORIES") {
                 for part in cats.split(',') {
@@ -2005,6 +2136,20 @@ impl eframe::App for ClamAVEdrApp {
                         ui.strong("Daily Intel Auto-Update:");
                         ui.monospace(&self.wf_auto_update);
                         ui.end_row();
+
+                        ui.strong("Sinkhole-CA (HTTPS Block Page):");
+                        let ca_c = if self.wf_sinkhole_ca == "installed" {
+                            egui::Color32::from_rgb(34, 197, 94)
+                        } else {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        };
+                        let ca_label = if self.wf_sinkhole_ca == "installed" {
+                            format!("{} (expires: {}, auto-renew ON)", self.wf_sinkhole_ca, self.wf_ca_expires)
+                        } else {
+                            self.wf_sinkhole_ca.clone()
+                        };
+                        ui.colored_label(ca_c, ca_label);
+                        ui.end_row();
                     });
 
                 ui.add_space(6.0);
@@ -2054,6 +2199,14 @@ impl eframe::App for ClamAVEdrApp {
                         let _ = Command::new("xdg-open")
                             .arg("http://127.0.0.2/?domain=coinhive.com")
                             .spawn();
+                    }
+                    if ui.add_enabled(!busy, btn_primary("Setup Sinkhole-CA")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), "setup-ca".to_string()],
+                            "Installing Sinkhole-CA into OS & all browser trust stores...",
+                            false,
+                            false,
+                        );
                     }
                 });
 
@@ -2650,6 +2803,8 @@ impl eframe::App for ClamAVEdrApp {
                                 ("egui / eframe", "https://github.com/emilk/egui", "MIT / Apache-2.0"),
                                 ("ksni (StatusNotifierItem)", "https://github.com/iovxw/ksni", "MIT / Apache-2.0"),
                                 ("rfd (Rusty File Dialogs)", "https://github.com/PolyMeilex/rfd", "MIT"),
+                                ("rustls", "https://github.com/rustls/rustls", "Apache-2.0 / ISC / MIT"),
+                                ("rcgen", "https://github.com/rustls/rcgen", "MIT / Apache-2.0"),
                                 ("nftables (Netfilter)", "https://netfilter.org/projects/nftables/", "GPL-2.0"),
                                 ("Suricata (OISF)", "https://suricata.io/", "GPL-2.0"),
                                 ("Emerging Threats Open", "https://rules.emergingthreats.net/", "BSD"),
