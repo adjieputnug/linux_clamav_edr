@@ -26,8 +26,102 @@ USER_HOME=$(realpath "$RAW_HOME")
 QUARANTINE_DIR="$USER_HOME/clamav_quarantine"
 RESTORE_DIR="$USER_HOME/clamav_restored"
 
+restore_one_file() {
+    local selected_file="$1"
+    local selected_name
+    selected_name=$(basename "$selected_file")
+
+    if [ ! -f "$selected_file" ]; then
+        echo -e "${RED}❌ File tidak ditemukan: $selected_name${NC}"
+        return 1
+    fi
+
+    mkdir -p "$RESTORE_DIR"
+    chown "$REAL_USER:$REAL_USER" "$RESTORE_DIR"
+    chmod 755 "$RESTORE_DIR"
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d "$RESTORE_DIR/.restore_tmp_XXXXXX")
+
+    if [[ "$selected_name" == *.zip ]]; then
+        if ! unzip -q -o -P infected "$selected_file" -d "$tmp_dir"; then
+            rm -rf "$tmp_dir"
+            echo -e "${RED}❌ Gagal mengekstrak file ZIP karantina: $selected_name${NC}"
+            return 1
+        fi
+    else
+        cp -a -- "$selected_file" "$tmp_dir/"
+    fi
+
+    local restored_paths=()
+    while IFS= read -r -d '' extracted_file; do
+        local raw_base clean_base dest_path
+        raw_base=$(basename "$extracted_file")
+        clean_base=$(echo "$raw_base" | sed -E 's/_[0-9]{8}_[0-9]{6}$//')
+        if [ -z "$clean_base" ]; then
+            clean_base="$raw_base"
+        fi
+
+        dest_path="$RESTORE_DIR/$clean_base"
+        if [ -e "$dest_path" ]; then
+            dest_path="${RESTORE_DIR}/${clean_base}_restored_$(date +%Y%m%d_%H%M%S)"
+        fi
+
+        mv -f -- "$extracted_file" "$dest_path"
+        chown "$REAL_USER:$REAL_USER" "$dest_path"
+        chmod u+rw "$dest_path"
+        restored_paths+=("$dest_path")
+    done < <(find "$tmp_dir" -maxdepth 1 -type f -print0)
+
+    rm -rf "$tmp_dir"
+    rm -f -- "$selected_file"
+
+    for rpath in "${restored_paths[@]}"; do
+        echo -e "✅ File berhasil di-restore ke: ${GREEN}$rpath${NC}"
+    done
+}
+
+# Mode CLI non-interaktif (untuk integrasi GUI)
+case "${1:-}" in
+    --list)
+        if [ ! -d "$QUARANTINE_DIR" ]; then
+            exit 0
+        fi
+        while IFS= read -r -d '' fpath; do
+            fname=$(basename "$fpath")
+            fsize=$(du -h "$fpath" 2>/dev/null | awk '{print $1}')
+            fmtime=$(date -r "$fpath" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "-")
+            printf "%s\t%s\t%s\n" "$fname" "$fsize" "$fmtime"
+        done < <(find "$QUARANTINE_DIR" -maxdepth 1 -type f ! -name ".*" -print0 | sort -z)
+        exit 0
+        ;;
+    --restore)
+        target_name="${2:-}"
+        if [ -z "$target_name" ] || [[ "$target_name" == */* ]] || [[ "$target_name" == ".." ]]; then
+            echo "❌ Nama file tidak valid." >&2
+            exit 1
+        fi
+        restore_one_file "$QUARANTINE_DIR/$target_name"
+        exit $?
+        ;;
+    --delete)
+        target_name="${2:-}"
+        if [ -z "$target_name" ] || [[ "$target_name" == */* ]] || [[ "$target_name" == ".." ]]; then
+            echo "❌ Nama file tidak valid." >&2
+            exit 1
+        fi
+        if [ ! -f "$QUARANTINE_DIR/$target_name" ]; then
+            echo "❌ File tidak ditemukan: $target_name" >&2
+            exit 1
+        fi
+        rm -f -- "$QUARANTINE_DIR/$target_name"
+        echo "✅ File karantina dihapus permanen: $target_name"
+        exit 0
+        ;;
+esac
+
 echo "=========================================================="
-echo "  ClamAV EDR - Quarantine File Restore                    "
+echo "  Linux ClamAV EDR - Quarantine File Restore              "
 echo "=========================================================="
 
 if [ ! -d "$QUARANTINE_DIR" ]; then
@@ -46,11 +140,11 @@ fi
 echo "Daftar file di dalam karantina ($QUARANTINE_DIR):"
 echo "----------------------------------------------------------"
 for i in "${!FILES[@]}"; do
-     idx=$((i + 1))
-     fpath="${FILES[$i]}"
-     fname=$(basename "$fpath")
-     fsize=$(du -h "$fpath" 2>/dev/null | awk '{print $1}')
-     printf "  ${CYAN}[%d]${NC} %s ${YELLOW}(%s)${NC}\n" "$idx" "$fname" "$fsize"
+    idx=$((i + 1))
+    fpath="${FILES[$i]}"
+    fname=$(basename "$fpath")
+    fsize=$(du -h "$fpath" 2>/dev/null | awk '{print $1}')
+    printf "  ${CYAN}[%d]${NC} %s ${YELLOW}(%s)${NC}\n" "$idx" "$fname" "$fsize"
 done
 echo "----------------------------------------------------------"
 printf "  ${RED}[0]${NC} Batal / Keluar\n"
@@ -69,53 +163,7 @@ if [ "$CHOICE" -eq 0 ]; then
     exit 0
 fi
 
-SELECTED_FILE="${FILES[$((CHOICE - 1))]}"
-SELECTED_NAME=$(basename "$SELECTED_FILE")
-
-# Pastikan direktori clamav_restored tersedia dan dimiliki oleh user
-mkdir -p "$RESTORE_DIR"
-chown "$REAL_USER:$REAL_USER" "$RESTORE_DIR"
-chmod 755 "$RESTORE_DIR"
-
-TMP_DIR=$(mktemp -d "$RESTORE_DIR/.restore_tmp_XXXXXX")
-
-if [[ "$SELECTED_NAME" == *.zip ]]; then
-    if ! unzip -q -o -P infected "$SELECTED_FILE" -d "$TMP_DIR"; then
-        rm -rf "$TMP_DIR"
-        echo -e "${RED}❌ Gagal mengekstrak file ZIP karantina: $SELECTED_NAME${NC}"
-        exit 1
-    fi
-else
-    cp -a -- "$SELECTED_FILE" "$TMP_DIR/"
-fi
-
-RESTORED_PATHS=()
-while IFS= read -r -d '' extracted_file; do
-    raw_base=$(basename "$extracted_file")
-    # Hilangkan suffix timestamp _YYYYMMDD_HHMMSS jika ada
-    clean_base=$(echo "$raw_base" | sed -E 's/_[0-9]{8}_[0-9]{6}$//')
-    if [ -z "$clean_base" ]; then
-        clean_base="$raw_base"
-    fi
-
-    dest_path="$RESTORE_DIR/$clean_base"
-    if [ -e "$dest_path" ]; then
-        dest_path="${RESTORE_DIR}/${clean_base}_restored_$(date +%Y%m%d_%H%M%S)"
-    fi
-
-    mv -f -- "$extracted_file" "$dest_path"
-    chown "$REAL_USER:$REAL_USER" "$dest_path"
-    chmod u+rw "$dest_path"
-    RESTORED_PATHS+=("$dest_path")
-done < <(find "$TMP_DIR" -maxdepth 1 -type f -print0)
-
-rm -rf "$TMP_DIR"
-rm -f -- "$SELECTED_FILE"
-
-echo "----------------------------------------------------------"
-for rpath in "${RESTORED_PATHS[@]}"; do
-    echo -e "✅ File berhasil di-restore ke: ${GREEN}$rpath${NC}"
-done
+restore_one_file "${FILES[$((CHOICE - 1))]}"
 echo -e "${YELLOW}⚠️  Catatan: Folder $RESTORE_DIR dikecualikan dari scan real-time.${NC}"
 echo -e "${YELLOW}   Jika file dipindahkan ke folder lain, ClamAV akan memindainya kembali.${NC}"
 echo "=========================================================="
