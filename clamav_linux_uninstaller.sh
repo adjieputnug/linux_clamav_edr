@@ -3,7 +3,7 @@
 # Linux ClamAV EDR - Universal Automated Uninstaller
 # Repository : https://github.com/adjieputnug/linux_clamav_edr
 # License    : MIT License (see LICENSE)
-# Upstream   : ClamAV (https://www.clamav.net/, GPL-2.0) | PyQt5 / Qt (GPL-3.0)
+# Upstream   : ClamAV (https://www.clamav.net/, GPL-2.0) | egui/eframe, ksni, rfd (MIT / Apache-2.0)
 # ==============================================================================
 
 if [ "$EUID" -ne 0 ]; then
@@ -59,6 +59,9 @@ echo ""
 # [TAHAP 1] Hentikan & Nonaktifkan Seluruh Layanan, UI, dan Timer
 echo "[1/7] Menghentikan dan menonaktifkan seluruh service, UI tray, & timer..."
 SERVICES=(
+    "clam-ips-watcher.service"
+    "suricata.service"
+    "suricata-ids.service"
     "clam-watcher.service"
     "clamav-clamonacc.service"
     "clamonacc.service"
@@ -80,12 +83,28 @@ done
 
 pkill -9 -f "clamav-edr-ui" 2>/dev/null || true
 pkill -9 -f "/usr/local/bin/clam-watcher.sh" 2>/dev/null || true
+pkill -9 -f "/usr/local/bin/clam-ips-watcher.sh" 2>/dev/null || true
 pkill -9 -x "clamonacc" 2>/dev/null || true
 pkill -9 -x "clamd" 2>/dev/null || true
 pkill -9 -x "freshclam" 2>/dev/null || true
 
-# [TAHAP 2] Hapus Unit Systemd Custom & Drop-in Override
-echo "[2/7] Menghapus unit systemd custom dan sandbox override..."
+# [TAHAP 2] Hapus Unit Systemd Custom, Rules nftables, & Drop-in Override
+echo "[2/7] Menghapus unit systemd custom, sandbox override, Web Filter hosts, & nftables..."
+if command -v clam-webfilter >/dev/null 2>&1; then
+    clam-webfilter disable 2>/dev/null || true
+fi
+if [ -f /etc/hosts ] && grep -qF "# >>> CLAMAV-EDR-WEBFILTER BEGIN >>>" /etc/hosts; then
+    awk '
+        $0 == "# >>> CLAMAV-EDR-WEBFILTER BEGIN >>>" { skip=1; next }
+        $0 == "# <<< CLAMAV-EDR-WEBFILTER END <<<" { skip=0; next }
+        !skip { print }
+    ' /etc/hosts > /etc/hosts.clamtmp && cat /etc/hosts.clamtmp > /etc/hosts && rm -f /etc/hosts.clamtmp
+fi
+if command -v nft >/dev/null 2>&1; then
+    nft delete table inet clamav_edr_appfilter 2>/dev/null || true
+    nft delete table inet clamav_edr_ips 2>/dev/null || true
+fi
+rm -f /etc/systemd/system/clam-ips-watcher.service
 rm -f /etc/systemd/system/clam-watcher.service
 rm -f /etc/systemd/system/clam-cleanup.service
 rm -f /etc/systemd/system/clam-cleanup.timer
@@ -104,28 +123,39 @@ systemctl reset-failed 2>/dev/null || true
 # [TAHAP 3] Hapus Script, Command CLI, UI, & Shortcut Desktop
 echo "[3/7] Menghapus script internal, command CLI, UI, dan autostart..."
 rm -f /usr/local/bin/clam-watcher.sh /usr/local/bin/clam-watcher.sh.bak*
+rm -f /usr/local/bin/clam-ips-watcher.sh /usr/local/bin/clam-ips-watcher.sh.bak*
 rm -f /usr/local/bin/clam-cleanup.sh /usr/local/bin/clam-cleanup.sh.bak*
 rm -f /usr/local/bin/clam-quarantine.sh /usr/local/bin/clam-quarantine.sh.bak*
 rm -f /usr/local/bin/clam-start
 rm -f /usr/local/bin/clam-stop
 rm -f /usr/local/bin/clam-status
 rm -f /usr/local/bin/clam-restore
+rm -f /usr/local/bin/clam-webfilter
+rm -f /usr/local/bin/clam-appfilter
+rm -f /usr/local/bin/clam-ids
 rm -f /usr/local/bin/clamav-edr-ui
 
 rm -f "$USER_HOME/.local/bin/clam-start"
 rm -f "$USER_HOME/.local/bin/clam-stop"
 rm -f "$USER_HOME/.local/bin/clam-status"
 rm -f "$USER_HOME/.local/bin/clam-restore"
+rm -f "$USER_HOME/.local/bin/clam-webfilter"
+rm -f "$USER_HOME/.local/bin/clam-appfilter"
+rm -f "$USER_HOME/.local/bin/clam-ids"
 rm -f "$USER_HOME/.local/bin/clamav-edr-ui"
 
 rm -f /usr/share/applications/clamav-edr.desktop
+rm -f /usr/share/icons/hicolor/scalable/apps/clamav-edr.svg
 rm -f "$USER_HOME/.local/share/applications/clamav-edr.desktop"
+rm -f "$USER_HOME/.local/share/icons/hicolor/scalable/apps/clamav-edr.svg"
 rm -f "$USER_HOME/.config/autostart/clamav-edr-tray.desktop"
 update-desktop-database /usr/share/applications 2>/dev/null || true
+gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 
 # [TAHAP 4] Hapus Konfigurasi, Environment, Database Signature, Socket, & Log
 echo "[4/7] Menghapus file konfigurasi, database virus, dan socket runtime..."
 rm -f /etc/clamav-edr.env
+rm -rf /etc/clamav-edr /var/lib/clamav-edr
 rm -rf /etc/clamd.d /etc/clamav
 rm -f /etc/clamd.conf /etc/clamd.conf.bak*
 rm -f /etc/freshclam.conf /etc/freshclam.conf.bak* /etc/freshclam.conf.rpmsave
