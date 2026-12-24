@@ -778,7 +778,8 @@ impl SinkholeCertResolver {
         }
 
         let ca_key = rcgen::KeyPair::from_pem(&self.ca_key_pem).ok()?;
-        let ca_params = rcgen::CertificateParams::from_ca_cert_pem(&self.ca_crt_pem).ok()?;
+        let mut ca_params = rcgen::CertificateParams::from_ca_cert_pem(&self.ca_crt_pem).ok()?;
+        ca_params.key_identifier_method = rcgen::KeyIdMethod::Sha256;
         let ca_cert = ca_params.self_signed(&ca_key).ok()?;
 
         let mut sans = vec![host.clone()];
@@ -788,7 +789,15 @@ impl SinkholeCertResolver {
             sans.push(format!("www.{host}"));
         }
 
+        let now = time::OffsetDateTime::now_utc();
         let mut params = rcgen::CertificateParams::new(sans).ok()?;
+        params.not_before = now - time::Duration::days(1);
+        params.not_after = now + time::Duration::days(90);
+        params.is_ca = rcgen::IsCa::NoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        params.key_identifier_method = rcgen::KeyIdMethod::Sha256;
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, host.clone());
@@ -858,6 +867,58 @@ fn spawn_https_blockpage() {
             });
         }
     });
+}
+
+fn run_gen_ca_mode(crt_path: &str, key_path: &str) {
+    let now = time::OffsetDateTime::now_utc();
+    let mut params = match rcgen::CertificateParams::new(Vec::<String>::new()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to initialize CA params: {e}");
+            std::process::exit(1);
+        }
+    };
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(3650);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    params.key_identifier_method = rcgen::KeyIdMethod::Sha256;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Linux ClamAV EDR Sinkhole CA");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, "Linux ClamAV EDR");
+
+    let key = match rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("Failed to generate CA key: {e}");
+            std::process::exit(1);
+        }
+    };
+    let cert = match params.self_signed(&key) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Failed to self-sign CA cert: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(parent) = Path::new(crt_path).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(e) = fs::write(key_path, key.serialize_pem()) {
+        eprintln!("Failed to write CA key: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = fs::write(crt_path, cert.pem()) {
+        eprintln!("Failed to write CA cert: {e}");
+        std::process::exit(1);
+    }
 }
 
 fn run_blockpage_mode() {
@@ -2851,6 +2912,15 @@ fn main() {
     if args.iter().any(|a| a == "--blockpage") {
         run_blockpage_mode();
         return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--gen-ca") {
+        if let (Some(crt), Some(key)) = (args.get(pos + 1), args.get(pos + 2)) {
+            run_gen_ca_mode(crt, key);
+            return;
+        }
+        eprintln!("Usage: clamav-edr-ui --gen-ca <ca.crt> <ca.key>");
+        std::process::exit(1);
     }
 
     // Ensure background tray icon is running when Control Center is launched directly

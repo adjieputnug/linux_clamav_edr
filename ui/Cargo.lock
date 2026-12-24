@@ -405,13 +405,14 @@ dependencies = [
 
 [[package]]
 name = "clamav-edr-ui"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "eframe",
  "ksni",
  "rcgen",
  "rfd",
  "rustls",
+ "time",
 ]
 
 [[package]]
