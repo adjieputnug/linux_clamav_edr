@@ -2,6 +2,42 @@
 
 Universal automated installer, uninstaller, CLI security suite, and **Native Rust Desktop Control Center + Lightweight System Tray UI** combining **ClamAV Real-Time On-Access Prevention (`fanotify`)**, **Category-Based Web Filter**, **nftables Apps Filter (+ optional OpenSnitch integration)**, **Endpoint Firewall**, and **Suricata Network IDS + Hybrid TLS/JA3 Botnet Inspection + Active IPS Auto-Ban** across major Linux distributions.
 
+## Screenshots
+
+### Security Control Center & All-Layer Dashboard
+
+![Linux ClamAV EDR Dashboard](./assets/screenshots/01-dashboard.png)
+
+### Feature Tabs Showcase
+
+| Manual Scanner | Scanner Exclusions |
+| :---: | :---: |
+| ![Manual Scanner](./assets/screenshots/02-manual-scanner.png) | ![Scanner Exclusions](./assets/screenshots/03-scanner-exclusions.png) |
+
+| Web Filter (Category Feeds & Block Page) | Apps Filter (Isolation & Firewall) |
+| :---: | :---: |
+| ![Web Filter](./assets/screenshots/04-web-filter.png) | ![Apps Filter](./assets/screenshots/05-apps-filter.png) |
+
+| Endpoint Firewall (`nftables`) | Network IDS / Active IPS (Suricata + WARP) |
+| :---: | :---: |
+| ![Endpoint Firewall](./assets/screenshots/06-firewall.png) | ![Network IDS / Active IPS](./assets/screenshots/07-ids-ips.png) |
+
+| Quarantine Manager | Live Logs (`journalctl`) |
+| :---: | :---: |
+| ![Quarantine Manager](./assets/screenshots/08-quarantine.png) | ![Live Logs](./assets/screenshots/09-live-logs.png) |
+
+| About & Upstream References |
+| :---: |
+| ![About & References](./assets/screenshots/10-about.png) |
+
+### Dynamic Web Filter Block Pages (`127.0.0.2:80`)
+
+When a blocked HTTP domain is accessed, `clam-blockpage.service` serves an instant `403 Forbidden` page dynamically identifying the blocked URL, security category, threat feed reference, and whitelist command:
+
+| Cryptomining (`NoCoin`) | Malware & Phishing (`Malware-Filter / Phishing Army`) | Ads & Trackers (`StevenBlack`) |
+| :---: | :---: | :---: |
+| ![Cryptomining Block Page](./assets/screenshots/11-blockpage-cryptomining.png) | ![Malware & Phishing Block Page](./assets/screenshots/12-blockpage-malware.png) | ![Ads & Trackers Block Page](./assets/screenshots/13-blockpage-ads.png) |
+
 ## Supported Linux Distributions
 
 The installer automatically detects your distribution's package manager, ClamAV configuration paths, runtime sockets, and systemd unit names:
