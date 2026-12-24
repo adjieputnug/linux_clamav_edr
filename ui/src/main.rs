@@ -544,8 +544,8 @@ fn lookup_block_reason(domain: &str) -> (&'static str, &'static str, &'static st
         if file_contains_domain("/etc/clamav-edr/webfilter-blacklist.txt", &clean, bare) {
             return (
                 "Custom Blacklist",
-                "Daftar Hitam Lokal (/etc/clamav-edr/webfilter-blacklist.txt)",
-                "Domain ini ditambahkan secara manual ke daftar blokir pribadi oleh administrator sistem.",
+                "Local Custom Blacklist (/etc/clamav-edr/webfilter-blacklist.txt)",
+                "This domain was manually blocked by the system administrator.",
             );
         }
         let catalogs: [(&str, &str, &str, &str); 5] = [
@@ -553,31 +553,31 @@ fn lookup_block_reason(domain: &str) -> (&'static str, &'static str, &'static st
                 "/var/lib/clamav-edr/cat-malware_phishing.txt",
                 "Malware & Phishing",
                 "Curben Malware-Filter (URLhaus & Phishing mirrors) & Phishing Army",
-                "Situs ini teridentifikasi menyebarkan malware, skrip berbahaya, atau halaman penipuan phishing.",
+                "This site has been identified as distributing malware, malicious scripts, or credential-stealing phishing pages.",
             ),
             (
                 "/var/lib/clamav-edr/cat-c2_botnet.txt",
                 "Botnet C2 & Threat Intel",
                 "Firebog RPiList Malware & Threat Intelligence",
-                "Domain ini terindikasi sebagai infrastruktur Command & Control (C2) botnet atau host malware aktif.",
+                "This domain is flagged as active botnet Command & Control (C2) or malware infrastructure.",
             ),
             (
                 "/var/lib/clamav-edr/cat-cryptomining.txt",
                 "Cryptomining",
                 "NoCoin (adblock-nocoin-list)",
-                "Situs atau skrip ini menjalankan penambangan kripto di browser (cryptojacking) tanpa izin pengguna.",
+                "This domain hosts unauthorized in-browser cryptomining (cryptojacking) scripts.",
             ),
             (
                 "/var/lib/clamav-edr/cat-ads_trackers.txt",
                 "Ads & Trackers",
                 "StevenBlack Unified Hosts",
-                "Domain ini terdaftar sebagai server pelacak privasi (tracker), telemetri, atau iklan agresif.",
+                "This domain is listed as a privacy tracker, telemetry collector, or intrusive ad network.",
             ),
             (
                 "/var/lib/clamav-edr/cat-adult_gambling.txt",
                 "Adult & Gambling",
                 "StevenBlack Gambling & Adult Hosts",
-                "Situs ini termasuk dalam kategori konten terlarang (perjudian / dewasa) sesuai kebijakan Web Filter.",
+                "This domain falls under restricted adult or gambling content policy.",
             ),
         ];
 
@@ -591,7 +591,7 @@ fn lookup_block_reason(domain: &str) -> (&'static str, &'static str, &'static st
     (
         "Web Filter Blocklist",
         "Linux ClamAV EDR Threat Feed Cache (/var/lib/clamav-edr/webfilter-domains.txt)",
-        "Domain ini diarahkan ke 127.0.0.2 oleh ClamAV EDR Web Filter untuk mencegah koneksi berisiko.",
+        "This domain is sinkholed to 127.0.0.2 by Linux ClamAV EDR Web Filter to prevent risky connections.",
     )
 }
 
@@ -664,11 +664,11 @@ fn handle_blockpage_client(mut stream: TcpStream) {
 
     let body = format!(
         r##"<!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Diblokir — Linux ClamAV EDR</title>
+  <title>Access Blocked — Linux ClamAV EDR</title>
   <style>
     :root {{ color-scheme: dark; }}
     body {{
@@ -696,7 +696,7 @@ fn handle_blockpage_client(mut stream: TcpStream) {
     .info td {{
       padding: 11px 14px; border-bottom: 1px solid #1e293b; font-size: 14px; vertical-align: top;
     }}
-    .info td.k {{ width: 165px; font-weight: 600; color: #94a3b8; }}
+    .info td.k {{ width: 175px; font-weight: 600; color: #94a3b8; }}
     .info td.v {{ color: #f1f5f9; word-break: break-word; }}
     code {{
       background: #0f172a; padding: 2px 6px; border-radius: 4px;
@@ -713,21 +713,21 @@ fn handle_blockpage_client(mut stream: TcpStream) {
         <path d="M22 22l20 20M42 22L22 42" stroke="#ffffff" stroke-width="5" stroke-linecap="round"/>
       </svg>
       <div>
-        <h1>Akses URL Diblokir oleh Linux ClamAV EDR</h1>
-        <p class="sub">Permintaan jaringan ke domain berisiko ini dicegah secara otomatis oleh Web Filter.</p>
+        <h1>Access Blocked by Linux ClamAV EDR</h1>
+        <p class="sub">This network request was automatically blocked by the Linux ClamAV EDR Web Filter.</p>
       </div>
     </div>
 
     <table class="info">
-      <tr><td class="k">URL / Target</td><td class="v"><code>{esc_url}</code></td></tr>
+      <tr><td class="k">Target URL</td><td class="v"><code>{esc_url}</code></td></tr>
       <tr><td class="k">Domain</td><td class="v"><code>{esc_dom}</code></td></tr>
-      <tr><td class="k">Kategori Blokir</td><td class="v"><span class="badge">{esc_cat}</span></td></tr>
-      <tr><td class="k">Referensi Sumber</td><td class="v">{esc_ref}</td></tr>
-      <tr><td class="k">Alasan Pemblokiran</td><td class="v">{esc_reason}</td></tr>
+      <tr><td class="k">Block Category</td><td class="v"><span class="badge">{esc_cat}</span></td></tr>
+      <tr><td class="k">Threat Feed Reference</td><td class="v">{esc_ref}</td></tr>
+      <tr><td class="k">Reason</td><td class="v">{esc_reason}</td></tr>
     </table>
 
     <div class="footer">
-      Jika Anda yakin situs ini aman (*false positive*), buka aplikasi <strong>Linux ClamAV EDR</strong> &rarr; tab <strong>Web Filter</strong> &rarr; masukkan <code>{esc_dom}</code> &rarr; klik <strong>Whitelist</strong>, atau jalankan:<br>
+      If you believe this is a false positive, open <strong>Linux ClamAV EDR</strong> &rarr; <strong>Web Filter</strong> tab &rarr; enter <code>{esc_dom}</code> &rarr; click <strong>Whitelist</strong>, or run:<br>
       <code>sudo clam-webfilter allow {esc_dom}</code>
     </div>
   </div>
