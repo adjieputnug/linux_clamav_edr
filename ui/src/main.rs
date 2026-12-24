@@ -1,0 +1,1925 @@
+use eframe::egui;
+use ksni::blocking::TrayMethods;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtectionState {
+    Protected,
+    Partial,
+    Stopped,
+}
+
+impl ProtectionState {
+    fn label(self) -> &'static str {
+        match self {
+            ProtectionState::Protected => "PROTECTED",
+            ProtectionState::Partial => "PARTIAL",
+            ProtectionState::Stopped => "UNPROTECTED",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct EnvConfig {
+    clamd_conf: String,
+    clamd_sock: String,
+    clamd_service: String,
+    freshclam_service: String,
+    clamonacc_service: String,
+    watcher_service: String,
+    cleanup_timer: String,
+}
+
+fn unit_exists(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["list-unit-files", unit, "--no-legend"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn get_unit_state(unit: &str) -> String {
+    Command::new("systemctl")
+        .args(["is-active", unit])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() {
+                "inactive".to_string()
+            } else {
+                s
+            }
+        })
+        .unwrap_or_else(|_| "inactive".to_string())
+}
+
+fn load_env_config() -> EnvConfig {
+    let mut cfg = EnvConfig {
+        clamd_conf: String::new(),
+        clamd_sock: String::new(),
+        clamd_service: String::new(),
+        freshclam_service: String::new(),
+        clamonacc_service: "clamav-clamonacc.service".to_string(),
+        watcher_service: "clam-watcher.service".to_string(),
+        cleanup_timer: "clam-cleanup.timer".to_string(),
+    };
+
+    if let Ok(text) = fs::read_to_string("/etc/clamav-edr.env") {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                if val.is_empty() {
+                    continue;
+                }
+                match k.trim() {
+                    "CLAMD_CONF" => cfg.clamd_conf = val,
+                    "CLAMD_SOCK" => cfg.clamd_sock = val,
+                    "CLAMD_SERVICE" => cfg.clamd_service = val,
+                    "FRESHCLAM_SERVICE" => cfg.freshclam_service = val,
+                    "CLAMONACC_SERVICE" => cfg.clamonacc_service = val,
+                    "WATCHER_SERVICE" => cfg.watcher_service = val,
+                    "CLEANUP_TIMER" => cfg.cleanup_timer = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if cfg.clamd_conf.is_empty() {
+        for c in [
+            "/etc/clamd.d/scan.conf",
+            "/etc/clamav/clamd.conf",
+            "/etc/clamd.conf",
+        ] {
+            if Path::new(c).is_file() {
+                cfg.clamd_conf = c.to_string();
+                break;
+            }
+        }
+    }
+
+    if cfg.clamd_sock.is_empty() {
+        for s in [
+            "/run/clamd.scan/clamd.sock",
+            "/run/clamav/clamd.ctl",
+            "/run/clamav/clamd.sock",
+        ] {
+            if Path::new(s).exists() {
+                cfg.clamd_sock = s.to_string();
+                break;
+            }
+        }
+        if cfg.clamd_sock.is_empty() {
+            cfg.clamd_sock = "/run/clamd.scan/clamd.sock".to_string();
+        }
+    }
+
+    if cfg.clamd_service.is_empty() {
+        for u in ["clamd@scan.service", "clamav-daemon.service", "clamd.service"] {
+            if unit_exists(u) {
+                cfg.clamd_service = u.to_string();
+                break;
+            }
+        }
+        if cfg.clamd_service.is_empty() {
+            cfg.clamd_service = "clamd@scan.service".to_string();
+        }
+    }
+
+    if cfg.freshclam_service.is_empty() {
+        for u in ["clamav-freshclam.service", "freshclam.service"] {
+            if unit_exists(u) {
+                cfg.freshclam_service = u.to_string();
+                break;
+            }
+        }
+        if cfg.freshclam_service.is_empty() {
+            cfg.freshclam_service = "clamav-freshclam.service".to_string();
+        }
+    }
+
+    cfg
+}
+
+fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn resolve_cmd(name: &str) -> String {
+    let usr_local = PathBuf::from("/usr/local/bin").join(name);
+    if usr_local.is_file() {
+        return usr_local.to_string_lossy().into_owned();
+    }
+    let local_bin = home_dir().join(".local/bin").join(name);
+    if local_bin.is_file() {
+        return local_bin.to_string_lossy().into_owned();
+    }
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    name.to_string()
+}
+
+fn compute_protection_state(cfg: &EnvConfig) -> (ProtectionState, Vec<(&'static str, String, String)>) {
+    let rows = vec![
+        (
+            "Signature Updater (Freshclam)",
+            cfg.freshclam_service.clone(),
+            get_unit_state(&cfg.freshclam_service),
+        ),
+        (
+            "Main Scanner Engine (clamd)",
+            cfg.clamd_service.clone(),
+            get_unit_state(&cfg.clamd_service),
+        ),
+        (
+            "On-Access Interceptor (fanotify)",
+            cfg.clamonacc_service.clone(),
+            get_unit_state(&cfg.clamonacc_service),
+        ),
+        (
+            "Active Quarantine Watcher",
+            cfg.watcher_service.clone(),
+            get_unit_state(&cfg.watcher_service),
+        ),
+        (
+            "7-Day Quarantine Cleanup",
+            cfg.cleanup_timer.clone(),
+            get_unit_state(&cfg.cleanup_timer),
+        ),
+    ];
+
+    let core_active = [&rows[1].2, &rows[2].2, &rows[3].2]
+        .iter()
+        .filter(|s| s.as_str() == "active")
+        .count();
+
+    let prot = match core_active {
+        3 => ProtectionState::Protected,
+        1 | 2 => ProtectionState::Partial,
+        _ => ProtectionState::Stopped,
+    };
+
+    (prot, rows)
+}
+
+fn dist_to_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0.0 {
+        ((px - x1) * dx + (py - y1) * dy) / len_sq
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    let proj_x = x1 + t * dx;
+    let proj_y = y1 + t * dy;
+    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+/// Generate a crisp 32x32 shield icon in RGBA8 format.
+fn build_shield_rgba(state: ProtectionState) -> (u32, u32, Vec<u8>) {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+
+    let (fr, fg, fb) = match state {
+        ProtectionState::Protected => (34u8, 197u8, 94u8),
+        ProtectionState::Partial => (245u8, 158u8, 11u8),
+        ProtectionState::Stopped => (239u8, 68u8, 68u8),
+    };
+    let (br, bg, bb) = match state {
+        ProtectionState::Protected => (20u8, 83u8, 45u8),
+        ProtectionState::Partial => (120u8, 53u8, 15u8),
+        ProtectionState::Stopped => (127u8, 29u8, 29u8),
+    };
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            // Shield boundary
+            let in_top = py >= 2.5;
+            let top_edge_y = 2.5 + ((px - 16.0).abs() / 12.0) * 4.5;
+            let half_w = if py <= 18.0 {
+                12.0
+            } else {
+                let t = ((py - 18.0) / 12.0).clamp(0.0, 1.0);
+                12.0 * (1.0 - t * t)
+            };
+
+            let inside = in_top && py >= top_edge_y && (px - 16.0).abs() <= half_w && py <= 30.0;
+            if !inside {
+                continue;
+            }
+
+            let is_border = (px - 16.0).abs() >= half_w - 1.5
+                || py <= top_edge_y + 1.5
+                || py >= 28.6;
+
+            let glyph_dist = match state {
+                ProtectionState::Protected => {
+                    let d1 = dist_to_segment(px, py, 10.5, 16.5, 14.5, 20.5);
+                    let d2 = dist_to_segment(px, py, 14.5, 20.5, 22.0, 12.0);
+                    d1.min(d2)
+                }
+                ProtectionState::Partial => {
+                    let d1 = dist_to_segment(px, py, 16.0, 10.5, 16.0, 17.5);
+                    let d2 = ((px - 16.0).powi(2) + (py - 21.5).powi(2)).sqrt();
+                    d1.min(d2)
+                }
+                ProtectionState::Stopped => {
+                    let d1 = dist_to_segment(px, py, 11.5, 12.0, 20.5, 21.0);
+                    let d2 = dist_to_segment(px, py, 20.5, 12.0, 11.5, 21.0);
+                    d1.min(d2)
+                }
+            };
+
+            let idx = (y * size + x) * 4;
+            if glyph_dist <= 1.65 {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            } else if is_border {
+                rgba[idx] = br;
+                rgba[idx + 1] = bg;
+                rgba[idx + 2] = bb;
+                rgba[idx + 3] = 255;
+            } else {
+                rgba[idx] = fr;
+                rgba[idx + 1] = fg;
+                rgba[idx + 2] = fb;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    (size as u32, size as u32, rgba)
+}
+
+fn build_shield_argb(state: ProtectionState) -> ksni::Icon {
+    let (w, h, rgba) = build_shield_rgba(state);
+    let mut argb = Vec::with_capacity(rgba.len());
+    for chunk in rgba.chunks_exact(4) {
+        argb.push(chunk[3]);
+        argb.push(chunk[0]);
+        argb.push(chunk[1]);
+        argb.push(chunk[2]);
+    }
+    ksni::Icon {
+        width: w as i32,
+        height: h as i32,
+        data: argb,
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn tray_pid_path() -> PathBuf {
+    if let Ok(runtime) = env::var("XDG_RUNTIME_DIR") {
+        PathBuf::from(runtime).join("clamav-edr-tray.pid")
+    } else {
+        PathBuf::from("/tmp/clamav-edr-tray.pid")
+    }
+}
+
+fn is_tray_running() -> bool {
+    let pid_file = tray_pid_path();
+    if let Ok(content) = fs::read_to_string(&pid_file) {
+        if let Ok(pid) = content.trim().parse::<u32>() {
+            return PathBuf::from(format!("/proc/{pid}")).exists();
+        }
+    }
+    false
+}
+
+struct ClamTray {
+    state: ProtectionState,
+    cfg: EnvConfig,
+    quit_flag: Arc<AtomicBool>,
+}
+
+impl ksni::Tray for ClamTray {
+    fn id(&self) -> String {
+        "clamav-edr".to_string()
+    }
+
+    fn title(&self) -> String {
+        "Linux ClamAV EDR".to_string()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        vec![build_shield_argb(self.state)]
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: format!("Linux ClamAV EDR — {}", self.state.label()),
+            description: "Click to open Control Center".to_string(),
+            icon_name: String::new(),
+            icon_pixmap: Vec::new(),
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        if let Ok(exe) = env::current_exe() {
+            let _ = Command::new(exe).spawn();
+        }
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::*;
+        vec![
+            StandardItem {
+                label: format!("Status: {}", self.state.label()),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Open Control Center".to_string(),
+                activate: Box::new(|_| {
+                    if let Ok(exe) = env::current_exe() {
+                        let _ = Command::new(exe).spawn();
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Start Protection".to_string(),
+                activate: Box::new(|_| {
+                    let cmd = resolve_cmd("clam-start");
+                    let _ = Command::new("pkexec").arg(cmd).spawn();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Stop Protection".to_string(),
+                activate: Box::new(|_| {
+                    let cmd = resolve_cmd("clam-stop");
+                    let _ = Command::new("pkexec").arg(cmd).spawn();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Update Virus Signatures".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    let script = format!(
+                        "systemctl stop {} 2>/dev/null || true; freshclam; systemctl start {} 2>/dev/null || true; systemctl reload {} 2>/dev/null || true",
+                        shell_quote(&this.cfg.freshclam_service),
+                        shell_quote(&this.cfg.freshclam_service),
+                        shell_quote(&this.cfg.clamd_service)
+                    );
+                    let _ = Command::new("pkexec").args(["/bin/bash", "-c", &script]).spawn();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Quit Tray".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    this.quit_flag.store(true, Ordering::Relaxed);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+fn run_tray_mode() {
+    let pid_file = tray_pid_path();
+    let _ = fs::write(&pid_file, std::process::id().to_string());
+
+    let cfg = load_env_config();
+    let (init_state, _) = compute_protection_state(&cfg);
+    let quit_flag = Arc::new(AtomicBool::new(false));
+
+    let tray = ClamTray {
+        state: init_state,
+        cfg: cfg.clone(),
+        quit_flag: Arc::clone(&quit_flag),
+    };
+
+    let handle = match tray.spawn() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Failed to register StatusNotifierItem tray icon: {e}");
+            let _ = fs::remove_file(&pid_file);
+            std::process::exit(1);
+        }
+    };
+
+    while !quit_flag.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_secs(5));
+        if quit_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let (new_state, _) = compute_protection_state(&cfg);
+        handle.update(move |t| {
+            t.state = new_state;
+        });
+    }
+
+    handle.shutdown();
+    let _ = fs::remove_file(&pid_file);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Dashboard,
+    Scanner,
+    Quarantine,
+    Logs,
+    Exclusions,
+    WebFilter,
+    AppsFilter,
+    IdsIps,
+}
+
+#[derive(Clone)]
+struct QuarantineItem {
+    name: String,
+    size: String,
+    mtime: String,
+}
+
+struct ClamAVEdrApp {
+    cfg: EnvConfig,
+    active_tab: Tab,
+
+    protection_state: ProtectionState,
+    last_icon_state: Option<ProtectionState>,
+    service_rows: Vec<(&'static str, String, String)>,
+    last_refresh: Instant,
+
+    status_bar: Arc<Mutex<String>>,
+    dash_output: Arc<Mutex<String>>,
+    task_running: Arc<AtomicBool>,
+    task_finished_trigger: Arc<AtomicBool>,
+
+    scan_target: String,
+    scan_output: Arc<Mutex<String>>,
+    scan_running: Arc<AtomicBool>,
+    scan_child: Arc<Mutex<Option<Child>>>,
+
+    quarantine_items: Arc<Mutex<Vec<QuarantineItem>>>,
+    selected_quarantine: Option<usize>,
+
+    log_source_idx: usize,
+    log_lines_idx: usize,
+    log_threats_only: bool,
+    logs_text: Arc<Mutex<String>>,
+
+    exclusions: Vec<String>,
+    selected_exclusion: Option<usize>,
+
+    wf_state: String,
+    wf_blocked_domains: String,
+    wf_blacklist_count: String,
+    wf_whitelist_count: String,
+    wf_last_updated: String,
+    wf_custom_lists: String,
+    wf_domain_input: String,
+
+    af_state: String,
+    af_blocked_ips: String,
+    af_blocked_tcp: String,
+    af_blocked_udp: String,
+    af_opensnitch: String,
+    af_ip_input: String,
+    af_port_proto_idx: usize,
+    af_port_input: String,
+    af_offline_cmd: String,
+
+    ids_suri_installed: String,
+    ids_suri_state: String,
+    ids_ips_state: String,
+    ids_iface: String,
+    ids_banned_ips: String,
+    ids_alerts_text: String,
+    ids_ban_ip_input: String,
+}
+
+fn parse_kv_output(raw: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    map
+}
+
+fn run_sync_output(cmd_name: &str, args: &[&str]) -> Option<String> {
+    let bin = resolve_cmd(cmd_name);
+    let out = Command::new(&bin).args(args).output().ok()?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(combined)
+}
+
+impl ClamAVEdrApp {
+    fn new() -> Self {
+        let cfg = load_env_config();
+        let (protection_state, service_rows) = compute_protection_state(&cfg);
+        let default_scan = home_dir().join("Downloads").to_string_lossy().into_owned();
+
+        let mut app = Self {
+            cfg,
+            active_tab: Tab::Dashboard,
+            protection_state,
+            last_icon_state: None,
+            service_rows,
+            last_refresh: Instant::now(),
+            status_bar: Arc::new(Mutex::new("Ready".to_string())),
+            dash_output: Arc::new(Mutex::new(String::new())),
+            task_running: Arc::new(AtomicBool::new(false)),
+            task_finished_trigger: Arc::new(AtomicBool::new(false)),
+            scan_target: default_scan,
+            scan_output: Arc::new(Mutex::new(String::new())),
+            scan_running: Arc::new(AtomicBool::new(false)),
+            scan_child: Arc::new(Mutex::new(None)),
+            quarantine_items: Arc::new(Mutex::new(Vec::new())),
+            selected_quarantine: None,
+            log_source_idx: 0,
+            log_lines_idx: 0,
+            log_threats_only: false,
+            logs_text: Arc::new(Mutex::new(String::new())),
+            exclusions: Vec::new(),
+            selected_exclusion: None,
+            wf_state: "UNKNOWN".to_string(),
+            wf_blocked_domains: "0".to_string(),
+            wf_blacklist_count: "0".to_string(),
+            wf_whitelist_count: "0".to_string(),
+            wf_last_updated: "never".to_string(),
+            wf_custom_lists: String::new(),
+            wf_domain_input: String::new(),
+            af_state: "UNKNOWN".to_string(),
+            af_blocked_ips: "none".to_string(),
+            af_blocked_tcp: "none".to_string(),
+            af_blocked_udp: "none".to_string(),
+            af_opensnitch: "not-installed".to_string(),
+            af_ip_input: String::new(),
+            af_port_proto_idx: 0,
+            af_port_input: String::new(),
+            af_offline_cmd: String::new(),
+            ids_suri_installed: "not-installed".to_string(),
+            ids_suri_state: "inactive".to_string(),
+            ids_ips_state: "inactive".to_string(),
+            ids_iface: "-".to_string(),
+            ids_banned_ips: "none".to_string(),
+            ids_alerts_text: String::new(),
+            ids_ban_ip_input: String::new(),
+        };
+        app.reload_exclusions();
+        app.refresh_logs();
+        app.refresh_webfilter();
+        app.refresh_appfilter();
+        app.refresh_ids();
+        app
+    }
+
+    fn refresh_webfilter(&mut self) {
+        if let Some(raw) = run_sync_output("clam-webfilter", &["status"]) {
+            let kv = parse_kv_output(&raw);
+            if let Some(v) = kv.get("STATE") {
+                self.wf_state = v.clone();
+            }
+            if let Some(v) = kv.get("BLOCKED_DOMAINS") {
+                self.wf_blocked_domains = v.clone();
+            }
+            if let Some(v) = kv.get("CUSTOM_BLACKLIST") {
+                self.wf_blacklist_count = v.clone();
+            }
+            if let Some(v) = kv.get("CUSTOM_WHITELIST") {
+                self.wf_whitelist_count = v.clone();
+            }
+            if let Some(v) = kv.get("LAST_UPDATED") {
+                self.wf_last_updated = v.clone();
+            }
+        }
+        if let Some(lists) = run_sync_output("clam-webfilter", &["list-custom"]) {
+            self.wf_custom_lists = lists;
+        }
+    }
+
+    fn refresh_appfilter(&mut self) {
+        if let Some(raw) = run_sync_output("clam-appfilter", &["status"]) {
+            let kv = parse_kv_output(&raw);
+            if let Some(v) = kv.get("APPFILTER_STATE") {
+                self.af_state = v.clone();
+            }
+            if let Some(v) = kv.get("BLOCKED_IPS") {
+                self.af_blocked_ips = v.clone();
+            }
+            if let Some(v) = kv.get("BLOCKED_TCP_PORTS") {
+                self.af_blocked_tcp = v.clone();
+            }
+            if let Some(v) = kv.get("BLOCKED_UDP_PORTS") {
+                self.af_blocked_udp = v.clone();
+            }
+            if let Some(v) = kv.get("OPENSNITCH") {
+                self.af_opensnitch = v.clone();
+            }
+        }
+    }
+
+    fn refresh_ids(&mut self) {
+        if let Some(raw) = run_sync_output("clam-ids", &["status"]) {
+            let kv = parse_kv_output(&raw);
+            if let Some(v) = kv.get("SURICATA_INSTALLED") {
+                self.ids_suri_installed = v.clone();
+            }
+            if let Some(v) = kv.get("SURICATA_STATE") {
+                self.ids_suri_state = v.clone();
+            }
+            if let Some(v) = kv.get("IPS_WATCHER_STATE") {
+                self.ids_ips_state = v.clone();
+            }
+            if let Some(v) = kv.get("PRIMARY_IFACE") {
+                self.ids_iface = v.clone();
+            }
+            if let Some(v) = kv.get("BANNED_IPS") {
+                self.ids_banned_ips = v.clone();
+            }
+        }
+        if let Some(alerts) = run_sync_output("clam-ids", &["alerts", "100"]) {
+            self.ids_alerts_text = alerts;
+        }
+    }
+
+    fn refresh_services(&mut self) {
+        let (st, rows) = compute_protection_state(&self.cfg);
+        self.protection_state = st;
+        self.service_rows = rows;
+        self.last_refresh = Instant::now();
+    }
+
+    fn run_privileged_command(&self, args: Vec<String>, status_msg: &str, refresh_excl: bool, reload_quar: bool) {
+        if self.task_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *self.status_bar.lock().unwrap() = status_msg.to_string();
+        self.dash_output.lock().unwrap().clear();
+
+        let status_bar = Arc::clone(&self.status_bar);
+        let dash_output = Arc::clone(&self.dash_output);
+        let task_running = Arc::clone(&self.task_running);
+        let finished_flag = Arc::clone(&self.task_finished_trigger);
+        let q_items = Arc::clone(&self.quarantine_items);
+        let clamd_conf = self.cfg.clamd_conf.clone();
+        let _ = (refresh_excl, clamd_conf);
+
+        thread::spawn(move || {
+            let mut child = match Command::new("pkexec")
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    *dash_output.lock().unwrap() = format!("Failed to launch pkexec: {e}\n");
+                    *status_bar.lock().unwrap() = "Failed to launch pkexec".to_string();
+                    task_running.store(false, Ordering::SeqCst);
+                    finished_flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            let out_buf = Arc::clone(&dash_output);
+            let t_out = thread::spawn(move || {
+                if let Some(s) = stdout {
+                    let reader = BufReader::new(s);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let mut guard = out_buf.lock().unwrap();
+                        guard.push_str(&line);
+                        guard.push('\n');
+                    }
+                }
+            });
+
+            let err_buf = Arc::clone(&dash_output);
+            let t_err = thread::spawn(move || {
+                if let Some(s) = stderr {
+                    let reader = BufReader::new(s);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let mut guard = err_buf.lock().unwrap();
+                        guard.push_str(&line);
+                        guard.push('\n');
+                    }
+                }
+            });
+
+            let status = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+
+            let code = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+            *status_bar.lock().unwrap() = format!("Completed (exit code {code})");
+
+            if reload_quar && code == 0 {
+                if let Ok(out) = Command::new("pkexec")
+                    .args([resolve_cmd("clam-restore"), "--list".to_string()])
+                    .output()
+                {
+                    if out.status.success() {
+                        let items = parse_quarantine_output(&String::from_utf8_lossy(&out.stdout));
+                        *q_items.lock().unwrap() = items;
+                    }
+                }
+            }
+
+            task_running.store(false, Ordering::SeqCst);
+            finished_flag.store(true, Ordering::SeqCst);
+        });
+    }
+
+    fn start_manual_scan(&self) {
+        if self.scan_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let target = self.scan_target.trim().to_string();
+        if target.is_empty() || !Path::new(&target).exists() {
+            *self.scan_output.lock().unwrap() = "Invalid target path.\n".to_string();
+            self.scan_running.store(false, Ordering::SeqCst);
+            return;
+        }
+
+        self.scan_output.lock().unwrap().clear();
+        *self.status_bar.lock().unwrap() = format!("Scanning {target}...");
+
+        let clamd_active = get_unit_state(&self.cfg.clamd_service) == "active";
+        let clamd_conf = self.cfg.clamd_conf.clone();
+        let scan_output = Arc::clone(&self.scan_output);
+        let scan_running = Arc::clone(&self.scan_running);
+        let scan_child = Arc::clone(&self.scan_child);
+        let status_bar = Arc::clone(&self.status_bar);
+
+        thread::spawn(move || {
+            let mut cmd = if clamd_active && !clamd_conf.is_empty() && resolve_cmd("clamdscan") != "clamdscan" {
+                let mut c = Command::new(resolve_cmd("clamdscan"));
+                c.args(["--fdpass", "--multiscan", "-c", &clamd_conf, &target]);
+                c
+            } else if clamd_active && !clamd_conf.is_empty() && Command::new("clamdscan").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+                let mut c = Command::new("clamdscan");
+                c.args(["--fdpass", "--multiscan", "-c", &clamd_conf, &target]);
+                c
+            } else {
+                let mut c = Command::new("clamscan");
+                c.args(["-r", "-i", &target]);
+                c
+            };
+
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    *scan_output.lock().unwrap() = format!("Failed to start scanner: {e}\n");
+                    *status_bar.lock().unwrap() = "Scan failed to launch".to_string();
+                    scan_running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            *scan_child.lock().unwrap() = Some(child);
+
+            let out_b = Arc::clone(&scan_output);
+            let t_out = thread::spawn(move || {
+                if let Some(s) = stdout {
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        let mut g = out_b.lock().unwrap();
+                        g.push_str(&line);
+                        g.push('\n');
+                    }
+                }
+            });
+            let err_b = Arc::clone(&scan_output);
+            let t_err = thread::spawn(move || {
+                if let Some(s) = stderr {
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        let mut g = err_b.lock().unwrap();
+                        g.push_str(&line);
+                        g.push('\n');
+                    }
+                }
+            });
+
+            let exit_code = loop {
+                thread::sleep(Duration::from_millis(120));
+                let mut guard = scan_child.lock().unwrap();
+                if let Some(ref mut ch) = *guard {
+                    match ch.try_wait() {
+                        Ok(Some(st)) => {
+                            let code = st.code().unwrap_or(-1);
+                            *guard = None;
+                            break code;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            *guard = None;
+                            break -1;
+                        }
+                    }
+                } else {
+                    break -1;
+                }
+            };
+
+            let _ = t_out.join();
+            let _ = t_err.join();
+
+            *status_bar.lock().unwrap() = match exit_code {
+                0 => "Scan complete: No threats found.".to_string(),
+                1 => "Scan complete: Threat(s) detected!".to_string(),
+                _ => format!("Scan stopped / exited (code {exit_code})"),
+            };
+            scan_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn cancel_manual_scan(&self) {
+        if let Some(ref mut ch) = *self.scan_child.lock().unwrap() {
+            let _ = ch.kill();
+        }
+    }
+
+    fn load_quarantine_list(&self) {
+        if self.task_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *self.status_bar.lock().unwrap() = "Loading quarantine list...".to_string();
+        let q_items = Arc::clone(&self.quarantine_items);
+        let status_bar = Arc::clone(&self.status_bar);
+        let task_running = Arc::clone(&self.task_running);
+
+        thread::spawn(move || {
+            match Command::new("pkexec")
+                .args([resolve_cmd("clam-restore"), "--list".to_string()])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let items = parse_quarantine_output(&String::from_utf8_lossy(&out.stdout));
+                    let count = items.len();
+                    *q_items.lock().unwrap() = items;
+                    *status_bar.lock().unwrap() = format!("Loaded {count} quarantined item(s).");
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    *status_bar.lock().unwrap() = if err.is_empty() {
+                        "Quarantine list canceled or failed.".to_string()
+                    } else {
+                        format!("Error: {err}")
+                    };
+                }
+                Err(e) => {
+                    *status_bar.lock().unwrap() = format!("pkexec error: {e}");
+                }
+            }
+            task_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn refresh_logs(&self) {
+        let sources = [
+            "All ClamAV EDR Units",
+            self.cfg.clamd_service.as_str(),
+            self.cfg.clamonacc_service.as_str(),
+            self.cfg.watcher_service.as_str(),
+            self.cfg.freshclam_service.as_str(),
+        ];
+        let lines_opts = ["100", "300", "500"];
+        let src = sources.get(self.log_source_idx).copied().unwrap_or(sources[0]);
+        let lines = lines_opts.get(self.log_lines_idx).copied().unwrap_or("100");
+        let threats_only = self.log_threats_only;
+
+        let mut args = vec!["-n".to_string(), lines.to_string(), "--no-pager".to_string()];
+        if src == "All ClamAV EDR Units" {
+            for u in [
+                &self.cfg.clamd_service,
+                &self.cfg.clamonacc_service,
+                &self.cfg.watcher_service,
+                &self.cfg.freshclam_service,
+            ] {
+                args.push("-u".to_string());
+                args.push(u.clone());
+            }
+        } else {
+            args.push("-u".to_string());
+            args.push(src.to_string());
+        }
+
+        let logs_text = Arc::clone(&self.logs_text);
+        thread::spawn(move || {
+            let text = match Command::new("journalctl").args(&args).output() {
+                Ok(out) => {
+                    let raw = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    if threats_only {
+                        let filtered: Vec<&str> = raw.lines().filter(|l| l.contains("FOUND")).collect();
+                        if filtered.is_empty() {
+                            "(No FOUND threat entries in selected log range)".to_string()
+                        } else {
+                            filtered.join("\n")
+                        }
+                    } else {
+                        raw
+                    }
+                }
+                Err(e) => format!("Failed to read journalctl: {e}"),
+            };
+            *logs_text.lock().unwrap() = text;
+        });
+    }
+
+    fn reload_exclusions(&mut self) {
+        self.exclusions.clear();
+        self.selected_exclusion = None;
+        if self.cfg.clamd_conf.is_empty() {
+            return;
+        }
+        if let Ok(content) = fs::read_to_string(&self.cfg.clamd_conf) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("OnAccessExcludePath") {
+                    if rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+                        let val = rest.trim().trim_matches('"').to_string();
+                        if !val.is_empty() {
+                            self.exclusions.push(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_quarantine_output(raw: &str) -> Vec<QuarantineItem> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let name = parts.next()?.trim().to_string();
+            let size = parts.next()?.trim().to_string();
+            let mtime = parts.next()?.trim().to_string();
+            if name.is_empty() {
+                None
+            } else {
+                Some(QuarantineItem { name, size, mtime })
+            }
+        })
+        .collect()
+}
+
+fn escape_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if "\\.^$|?*+()[]{}".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+impl eframe::App for ClamAVEdrApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.last_refresh.elapsed() >= Duration::from_secs(5) {
+            self.refresh_services();
+        }
+        if self.task_finished_trigger.swap(false, Ordering::SeqCst) {
+            self.refresh_services();
+            self.reload_exclusions();
+            self.refresh_webfilter();
+            self.refresh_appfilter();
+            self.refresh_ids();
+        }
+
+        if self.last_icon_state != Some(self.protection_state) {
+            let (w, h, rgba) = build_shield_rgba(self.protection_state);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(egui::IconData {
+                rgba,
+                width: w,
+                height: h,
+            }))));
+            self.last_icon_state = Some(self.protection_state);
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(500));
+
+        egui::TopBottomPanel::top("header_banner").show(ctx, |ui| {
+            ui.add_space(6.0);
+            let (bg, title, sub) = match self.protection_state {
+                ProtectionState::Protected => (
+                    egui::Color32::from_rgb(20, 83, 45),
+                    "PROTECTED — Real-Time On-Access Prevention Active",
+                    "Kernel fanotify blocking and active quarantine monitoring are running.",
+                ),
+                ProtectionState::Partial => (
+                    egui::Color32::from_rgb(120, 53, 15),
+                    "PARTIAL — Some Protection Services Are Inactive",
+                    "Click 'Start Protection' to activate all ClamAV EDR layers.",
+                ),
+                ProtectionState::Stopped => (
+                    egui::Color32::from_rgb(127, 29, 29),
+                    "UNPROTECTED — Real-Time ClamAV EDR Is Stopped",
+                    "Click 'Start Protection' to enable real-time malware blocking.",
+                ),
+            };
+
+            egui::Frame::NONE
+                .fill(bg)
+                .corner_radius(6.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            );
+                            ui.label(
+                                egui::RichText::new(sub).color(egui::Color32::from_gray(230)),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let busy = self.task_running.load(Ordering::SeqCst);
+                            if ui.add_enabled(!busy, egui::Button::new("Stop Protection")).clicked() {
+                                self.run_privileged_command(
+                                    vec![resolve_cmd("clam-stop")],
+                                    "Stopping ClamAV EDR services...",
+                                    false,
+                                    false,
+                                );
+                            }
+                            if ui.add_enabled(!busy, egui::Button::new("Start Protection")).clicked() {
+                                self.run_privileged_command(
+                                    vec![resolve_cmd("clam-start")],
+                                    "Starting ClamAV EDR services...",
+                                    false,
+                                    false,
+                                );
+                            }
+                        });
+                    });
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.active_tab, Tab::Dashboard, "Dashboard");
+                ui.selectable_value(&mut self.active_tab, Tab::Scanner, "Manual Scanner");
+                if ui
+                    .selectable_value(&mut self.active_tab, Tab::Quarantine, "Quarantine")
+                    .clicked()
+                    && self.quarantine_items.lock().unwrap().is_empty()
+                {
+                    self.load_quarantine_list();
+                }
+                ui.selectable_value(&mut self.active_tab, Tab::Logs, "Live Logs");
+                ui.selectable_value(&mut self.active_tab, Tab::Exclusions, "Exclusions");
+                if ui
+                    .selectable_value(&mut self.active_tab, Tab::WebFilter, "Web Filter")
+                    .clicked()
+                {
+                    self.refresh_webfilter();
+                }
+                if ui
+                    .selectable_value(&mut self.active_tab, Tab::AppsFilter, "Apps Filter")
+                    .clicked()
+                {
+                    self.refresh_appfilter();
+                }
+                if ui
+                    .selectable_value(&mut self.active_tab, Tab::IdsIps, "IDS / IPS")
+                    .clicked()
+                {
+                    self.refresh_ids();
+                }
+            });
+            ui.add_space(2.0);
+        });
+
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let status = self.status_bar.lock().unwrap().clone();
+                ui.label(status);
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
+            Tab::Dashboard => {
+                egui::Grid::new("svc_grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.strong("Layer / Component");
+                        ui.strong("Systemd Unit");
+                        ui.strong("Status");
+                        ui.end_row();
+
+                        for (label, unit, st) in &self.service_rows {
+                            ui.label(*label);
+                            ui.monospace(unit);
+                            let color = match st.as_str() {
+                                "active" => egui::Color32::from_rgb(34, 197, 94),
+                                "failed" => egui::Color32::from_rgb(239, 68, 68),
+                                _ => egui::Color32::from_rgb(245, 158, 11),
+                            };
+                            ui.colored_label(color, st.to_uppercase());
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(10.0);
+                let busy = self.task_running.load(Ordering::SeqCst);
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh Status").clicked() {
+                        self.refresh_services();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Restart Services")).clicked() {
+                        let script = format!(
+                            "systemctl stop {} {} 2>/dev/null || true; systemctl restart {}; for i in $(seq 1 60); do [ -S {} ] && break; sleep 1; done; systemctl start {} {}",
+                            shell_quote(&self.cfg.clamonacc_service),
+                            shell_quote(&self.cfg.watcher_service),
+                            shell_quote(&self.cfg.clamd_service),
+                            shell_quote(&self.cfg.clamd_sock),
+                            shell_quote(&self.cfg.watcher_service),
+                            shell_quote(&self.cfg.clamonacc_service)
+                        );
+                        self.run_privileged_command(
+                            vec!["/bin/bash".to_string(), "-c".to_string(), script],
+                            "Restarting ClamAV EDR services...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Update Virus Signatures (freshclam)")).clicked() {
+                        let script = format!(
+                            "systemctl stop {} 2>/dev/null || true; freshclam; systemctl start {} 2>/dev/null || true; systemctl reload {} 2>/dev/null || true",
+                            shell_quote(&self.cfg.freshclam_service),
+                            shell_quote(&self.cfg.freshclam_service),
+                            shell_quote(&self.cfg.clamd_service)
+                        );
+                        self.run_privileged_command(
+                            vec!["/bin/bash".to_string(), "-c".to_string(), script],
+                            "Updating virus signature database...",
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(format!(
+                    "Config: {}   |   Socket: {}   |   Quarantine: {}   |   Restored: {}",
+                    if self.cfg.clamd_conf.is_empty() {
+                        "Not found"
+                    } else {
+                        &self.cfg.clamd_conf
+                    },
+                    &self.cfg.clamd_sock,
+                    home_dir().join("clamav_quarantine").display(),
+                    home_dir().join("clamav_restored").display(),
+                ));
+
+                ui.add_space(6.0);
+                ui.strong("Action Output:");
+                let out = self.dash_output.lock().unwrap().clone();
+                egui::ScrollArea::vertical().id_salt("dash_out").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut out.as_str())
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
+            Tab::Scanner => {
+                ui.horizontal(|ui| {
+                    ui.label("Target:");
+                    ui.add(egui::TextEdit::singleline(&mut self.scan_target).desired_width(420.0));
+                    if ui.button("Select File...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_directory(home_dir()).pick_file() {
+                            self.scan_target = path.to_string_lossy().into_owned();
+                        }
+                    }
+                    if ui.button("Select Folder...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_directory(home_dir()).pick_folder() {
+                            self.scan_target = path.to_string_lossy().into_owned();
+                        }
+                    }
+                    let scanning = self.scan_running.load(Ordering::SeqCst);
+                    if ui.add_enabled(!scanning, egui::Button::new("Start Scan")).clicked() {
+                        self.start_manual_scan();
+                    }
+                    if ui.add_enabled(scanning, egui::Button::new("Cancel")).clicked() {
+                        self.cancel_manual_scan();
+                    }
+                });
+
+                ui.add_space(8.0);
+                let out = self.scan_output.lock().unwrap().clone();
+                egui::ScrollArea::vertical().id_salt("scan_out").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut out.as_str())
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(22)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
+            Tab::Quarantine => {
+                ui.label(format!(
+                    "Quarantined files are encrypted (ZIP password: infected) inside {} (root-only). Listing, restoring, or deleting prompts for admin authentication.",
+                    home_dir().join("clamav_quarantine").display()
+                ));
+                ui.add_space(6.0);
+
+                let busy = self.task_running.load(Ordering::SeqCst);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Load Quarantine List")).clicked() {
+                        self.load_quarantine_list();
+                    }
+                    let has_sel = self.selected_quarantine.is_some();
+                    if ui
+                        .add_enabled(!busy && has_sel, egui::Button::new("Restore to ~/clamav_restored"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.selected_quarantine {
+                            if let Some(item) = self.quarantine_items.lock().unwrap().get(idx).cloned() {
+                                self.run_privileged_command(
+                                    vec![resolve_cmd("clam-restore"), "--restore".to_string(), item.name.clone()],
+                                    &format!("Restoring {}...", item.name),
+                                    false,
+                                    true,
+                                );
+                                self.selected_quarantine = None;
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(!busy && has_sel, egui::Button::new("Delete Permanently"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.selected_quarantine {
+                            if let Some(item) = self.quarantine_items.lock().unwrap().get(idx).cloned() {
+                                self.run_privileged_command(
+                                    vec![resolve_cmd("clam-restore"), "--delete".to_string(), item.name.clone()],
+                                    &format!("Deleting {}...", item.name),
+                                    false,
+                                    true,
+                                );
+                                self.selected_quarantine = None;
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                let items = self.quarantine_items.lock().unwrap().clone();
+                if items.is_empty() {
+                    ui.label("(Click 'Load Quarantine List' to view quarantined archives)");
+                } else {
+                    egui::ScrollArea::vertical().id_salt("quar_list").show(ui, |ui| {
+                        for (idx, item) in items.iter().enumerate() {
+                            let selected = self.selected_quarantine == Some(idx);
+                            let row_label = format!("{}   |   {}   |   {}", item.name, item.size, item.mtime);
+                            if ui.selectable_label(selected, row_label).clicked() {
+                                self.selected_quarantine = Some(idx);
+                            }
+                        }
+                    });
+                }
+            }
+            Tab::Logs => {
+                let sources = [
+                    "All ClamAV EDR Units".to_string(),
+                    self.cfg.clamd_service.clone(),
+                    self.cfg.clamonacc_service.clone(),
+                    self.cfg.watcher_service.clone(),
+                    self.cfg.freshclam_service.clone(),
+                ];
+                let lines_opts = ["100", "300", "500"];
+
+                let mut refresh_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.label("Source:");
+                    egui::ComboBox::from_id_salt("log_src")
+                        .selected_text(&sources[self.log_source_idx])
+                        .show_ui(ui, |ui| {
+                            for (i, s) in sources.iter().enumerate() {
+                                ui.selectable_value(&mut self.log_source_idx, i, s);
+                            }
+                        });
+                    ui.label("Lines:");
+                    egui::ComboBox::from_id_salt("log_lines")
+                        .selected_text(lines_opts[self.log_lines_idx])
+                        .show_ui(ui, |ui| {
+                            for (i, l) in lines_opts.iter().enumerate() {
+                                ui.selectable_value(&mut self.log_lines_idx, i, *l);
+                            }
+                        });
+                    ui.checkbox(&mut self.log_threats_only, "Threats Only (FOUND)");
+                    if ui.button("Refresh Logs").clicked() {
+                        refresh_clicked = true;
+                    }
+                });
+                if refresh_clicked {
+                    self.refresh_logs();
+                }
+
+                ui.add_space(8.0);
+                let text = self.logs_text.lock().unwrap().clone();
+                egui::ScrollArea::vertical().id_salt("logs_out").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text.as_str())
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(22)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
+            Tab::Exclusions => {
+                let busy = self.task_running.load(Ordering::SeqCst);
+                ui.horizontal(|ui| {
+                    if ui.button("Reload from Config").clicked() {
+                        self.reload_exclusions();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Add Folder Exclusion...")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_directory(home_dir()).pick_folder() {
+                            let canonical = fs::canonicalize(&path).unwrap_or(path);
+                            let folder = canonical.to_string_lossy().trim_end_matches('/').to_string();
+                            if !self.exclusions.contains(&folder) && !self.cfg.clamd_conf.is_empty() {
+                                let line_onaccess = if folder.contains(' ') {
+                                    format!("OnAccessExcludePath \"{}\"", folder)
+                                } else {
+                                    format!("OnAccessExcludePath {}", folder)
+                                };
+                                let line_regex = format!("ExcludePath ^{}(/|$)", escape_regex_literal(&folder));
+                                let conf = &self.cfg.clamd_conf;
+                                let script = format!(
+                                    "printf '%s\\n%s\\n' {} {} >> {} && systemctl stop {} 2>/dev/null || true; systemctl restart {} && for i in $(seq 1 60); do [ -S {} ] && break; sleep 1; done && systemctl start {}",
+                                    shell_quote(&line_regex),
+                                    shell_quote(&line_onaccess),
+                                    shell_quote(conf),
+                                    shell_quote(&self.cfg.clamonacc_service),
+                                    shell_quote(&self.cfg.clamd_service),
+                                    shell_quote(&self.cfg.clamd_sock),
+                                    shell_quote(&self.cfg.clamonacc_service)
+                                );
+                                self.run_privileged_command(
+                                    vec!["/bin/bash".to_string(), "-c".to_string(), script],
+                                    &format!("Adding exclusion {folder}..."),
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(!busy && self.selected_exclusion.is_some(), egui::Button::new("Remove Selected"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.selected_exclusion {
+                            if let Some(target) = self.exclusions.get(idx).cloned() {
+                                let conf = &self.cfg.clamd_conf;
+                                let regex_line = format!("ExcludePath ^{}(/|$)", escape_regex_literal(&target));
+                                let py_code = format!(
+                                    "import pathlib; p=pathlib.Path({conf:?}); t={target:?}; r={regex_line:?}; lines=[ln for ln in p.read_text().splitlines() if ln.strip() not in (f'OnAccessExcludePath {{t}}', f'OnAccessExcludePath \"{{t}}\"', r)]; p.write_text('\\n'.join(lines)+'\\n')"
+                                );
+                                let script = format!(
+                                    "python3 -c {} && systemctl stop {} 2>/dev/null || true; systemctl restart {} && for i in $(seq 1 60); do [ -S {} ] && break; sleep 1; done && systemctl start {}",
+                                    shell_quote(&py_code),
+                                    shell_quote(&self.cfg.clamonacc_service),
+                                    shell_quote(&self.cfg.clamd_service),
+                                    shell_quote(&self.cfg.clamd_sock),
+                                    shell_quote(&self.cfg.clamonacc_service)
+                                );
+                                self.run_privileged_command(
+                                    vec!["/bin/bash".to_string(), "-c".to_string(), script],
+                                    &format!("Removing exclusion {target}..."),
+                                    true,
+                                    false,
+                                );
+                                self.selected_exclusion = None;
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().id_salt("excl_list").show(ui, |ui| {
+                    for (idx, path) in self.exclusions.iter().enumerate() {
+                        let sel = self.selected_exclusion == Some(idx);
+                        if ui.selectable_label(sel, path).clicked() {
+                            self.selected_exclusion = Some(idx);
+                        }
+                    }
+                });
+            }
+            Tab::WebFilter => {
+                let busy = self.task_running.load(Ordering::SeqCst);
+                egui::Grid::new("wf_stats")
+                    .striped(true)
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("Web Filter State:");
+                        let color = if self.wf_state == "ENABLED" {
+                            egui::Color32::from_rgb(34, 197, 94)
+                        } else {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        };
+                        ui.colored_label(color, &self.wf_state);
+                        ui.end_row();
+
+                        ui.strong("Blocked Domains (/etc/hosts):");
+                        ui.monospace(&self.wf_blocked_domains);
+                        ui.end_row();
+
+                        ui.strong("Custom Blacklist / Whitelist:");
+                        ui.monospace(format!("{} / {}", self.wf_blacklist_count, self.wf_whitelist_count));
+                        ui.end_row();
+
+                        ui.strong("Last Threat Feed Update:");
+                        ui.monospace(&self.wf_last_updated);
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_webfilter();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Enable Web Filter")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), "enable".to_string()],
+                            "Enabling DNS/Hosts Web Filter...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Disable Web Filter")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), "disable".to_string()],
+                            "Disabling Web Filter...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Update URLhaus & Phishing Feeds")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), "update".to_string()],
+                            "Updating threat feeds...",
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Domain:");
+                    ui.add(egui::TextEdit::singleline(&mut self.wf_domain_input).desired_width(260.0));
+                    let dom = self.wf_domain_input.trim().to_string();
+                    if ui.add_enabled(!busy && !dom.is_empty(), egui::Button::new("Blacklist")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), "block".to_string(), dom.clone()],
+                            &format!("Blacklisting {dom}..."),
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy && !dom.is_empty(), egui::Button::new("Unblock")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), "unblock".to_string(), dom.clone()],
+                            &format!("Removing {dom} from blacklist..."),
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy && !dom.is_empty(), egui::Button::new("Whitelist")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-webfilter"), "allow".to_string(), dom.clone()],
+                            &format!("Whitelisting {dom}..."),
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.strong("Custom Lists & Action Output:");
+                let combined = format!(
+                    "{}\n--- Action Output ---\n{}",
+                    self.wf_custom_lists,
+                    self.dash_output.lock().unwrap().as_str()
+                );
+                egui::ScrollArea::vertical().id_salt("wf_scroll").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut combined.as_str())
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
+            Tab::AppsFilter => {
+                let busy = self.task_running.load(Ordering::SeqCst);
+                egui::Grid::new("af_stats")
+                    .striped(true)
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("nftables Apps Filter:");
+                        let color = if self.af_state == "ENABLED" {
+                            egui::Color32::from_rgb(34, 197, 94)
+                        } else {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        };
+                        ui.colored_label(color, &self.af_state);
+                        ui.end_row();
+
+                        ui.strong("Blocked IPs/CIDRs:");
+                        ui.monospace(&self.af_blocked_ips);
+                        ui.end_row();
+
+                        ui.strong("Blocked TCP Ports:");
+                        ui.monospace(&self.af_blocked_tcp);
+                        ui.end_row();
+
+                        ui.strong("Blocked UDP Ports:");
+                        ui.monospace(&self.af_blocked_udp);
+                        ui.end_row();
+
+                        ui.strong("OpenSnitch Daemon:");
+                        ui.monospace(&self.af_opensnitch);
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_appfilter();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Enable Apps Filter")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-appfilter"), "enable".to_string()],
+                            "Enabling nftables Apps Filter...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Disable Apps Filter")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-appfilter"), "disable".to_string()],
+                            "Disabling Apps Filter...",
+                            false,
+                            false,
+                        );
+                    }
+                    if self.af_opensnitch != "not-installed" {
+                        if ui.add_enabled(!busy, egui::Button::new("Start OpenSnitch")).clicked() {
+                            self.run_privileged_command(
+                                vec![resolve_cmd("clam-appfilter"), "opensnitch-start".to_string()],
+                                "Starting OpenSnitch daemon...",
+                                false,
+                                false,
+                            );
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("Stop OpenSnitch")).clicked() {
+                            self.run_privileged_command(
+                                vec![resolve_cmd("clam-appfilter"), "opensnitch-stop".to_string()],
+                                "Stopping OpenSnitch daemon...",
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("IP / CIDR:");
+                    ui.add(egui::TextEdit::singleline(&mut self.af_ip_input).desired_width(170.0));
+                    let ip = self.af_ip_input.trim().to_string();
+                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Block IP")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-appfilter"), "block-ip".to_string(), ip.clone()],
+                            &format!("Blocking outbound IP {ip}..."),
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Unblock IP")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-appfilter"), "unblock-ip".to_string(), ip.clone()],
+                            &format!("Unblocking IP {ip}..."),
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Port:");
+                    let protos = ["tcp", "udp"];
+                    egui::ComboBox::from_id_salt("af_proto")
+                        .selected_text(protos[self.af_port_proto_idx])
+                        .show_ui(ui, |ui| {
+                            for (i, p) in protos.iter().enumerate() {
+                                ui.selectable_value(&mut self.af_port_proto_idx, i, *p);
+                            }
+                        });
+                    ui.add(egui::TextEdit::singleline(&mut self.af_port_input).desired_width(90.0));
+                    let proto = protos[self.af_port_proto_idx].to_string();
+                    let port = self.af_port_input.trim().to_string();
+                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Block Port")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-appfilter"), "block-port".to_string(), proto.clone(), port.clone()],
+                            &format!("Blocking outbound {proto}/{port}..."),
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Unblock Port")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-appfilter"), "unblock-port".to_string(), proto.clone(), port.clone()],
+                            &format!("Unblocking {proto}/{port}..."),
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Launch App Offline (no internet):");
+                    ui.add(egui::TextEdit::singleline(&mut self.af_offline_cmd).desired_width(240.0));
+                    let cmd_str = self.af_offline_cmd.trim().to_string();
+                    if ui.add_enabled(!cmd_str.is_empty(), egui::Button::new("Launch Isolated")).clicked() {
+                        let appfilter = resolve_cmd("clam-appfilter");
+                        let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+                        if !parts.is_empty() {
+                            let res = Command::new(&appfilter)
+                                .arg("run-offline")
+                                .args(parts)
+                                .spawn();
+                            *self.status_bar.lock().unwrap() = match res {
+                                Ok(_) => format!("Launched '{cmd_str}' in offline group clamav-no-net"),
+                                Err(e) => format!("Failed to launch '{cmd_str}': {e}"),
+                            };
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.strong("Action Output:");
+                let out = self.dash_output.lock().unwrap().clone();
+                egui::ScrollArea::vertical().id_salt("af_out").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut out.as_str())
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
+            Tab::IdsIps => {
+                let busy = self.task_running.load(Ordering::SeqCst);
+                egui::Grid::new("ids_stats")
+                    .striped(true)
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.strong("Suricata IDS Package:");
+                        ui.monospace(&self.ids_suri_installed);
+                        ui.end_row();
+
+                        ui.strong("Suricata Engine:");
+                        ui.monospace(&self.ids_suri_state);
+                        ui.end_row();
+
+                        ui.strong("Active IPS Auto-Ban Watcher:");
+                        ui.monospace(&self.ids_ips_state);
+                        ui.end_row();
+
+                        ui.strong("Monitored Interface:");
+                        ui.monospace(&self.ids_iface);
+                        ui.end_row();
+
+                        ui.strong("Banned IPs (24h nftables):");
+                        ui.monospace(&self.ids_banned_ips);
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_ids();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Setup Suricata + IPS")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-ids"), "setup".to_string()],
+                            "Installing/configuring Suricata IDS & IPS watcher...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Start IDS/IPS")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-ids"), "start".to_string()],
+                            "Starting Suricata IDS & IPS watcher...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Stop IDS/IPS")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-ids"), "stop".to_string()],
+                            "Stopping Suricata IDS & IPS watcher...",
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Update ET Open Rules")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-ids"), "update-rules".to_string()],
+                            "Updating Suricata ET Open rules...",
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("IPv4 Address:");
+                    ui.add(egui::TextEdit::singleline(&mut self.ids_ban_ip_input).desired_width(180.0));
+                    let ip = self.ids_ban_ip_input.trim().to_string();
+                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Ban 24h")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-ids"), "ban".to_string(), ip.clone()],
+                            &format!("Banning {ip} for 24h..."),
+                            false,
+                            false,
+                        );
+                    }
+                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Unban IP")).clicked() {
+                        self.run_privileged_command(
+                            vec![resolve_cmd("clam-ids"), "unban".to_string(), ip.clone()],
+                            &format!("Unbanning {ip}..."),
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.strong("Suricata Alerts (eve.json) & Action Output:");
+                let combined = format!(
+                    "{}\n--- Action Output ---\n{}",
+                    self.ids_alerts_text,
+                    self.dash_output.lock().unwrap().as_str()
+                );
+                egui::ScrollArea::vertical().id_salt("ids_scroll").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut combined.as_str())
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            }
+        });
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("Usage: clamav-edr-ui [--tray]");
+        println!("  --tray    Run lightweight system tray icon in background");
+        return;
+    }
+
+    if args.iter().any(|a| a == "--tray") {
+        run_tray_mode();
+        return;
+    }
+
+    // Ensure background tray icon is running when Control Center is launched directly
+    if !is_tray_running() {
+        if let Ok(exe) = env::current_exe() {
+            let _ = Command::new(exe).arg("--tray").spawn();
+        }
+    }
+
+    let cfg = load_env_config();
+    let (init_state, _) = compute_protection_state(&cfg);
+    let (w, h, rgba) = build_shield_rgba(init_state);
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("clamav-edr")
+            .with_inner_size([920.0, 640.0])
+            .with_min_inner_size([720.0, 500.0])
+            .with_icon(Arc::new(egui::IconData {
+                rgba,
+                width: w,
+                height: h,
+            })),
+        ..Default::default()
+    };
+
+    if let Err(e) = eframe::run_native(
+        "Linux ClamAV EDR Ultimate — Security Control Center",
+        native_options,
+        Box::new(|_cc| Ok(Box::new(ClamAVEdrApp::new()))),
+    ) {
+        eprintln!("Failed to launch UI: {e}");
+        std::process::exit(1);
+    }
+}

@@ -49,6 +49,18 @@ check_service "$CLAMD_SERVICE" "Main Scanner Engine (clamd)"
 check_service "$CLAMONACC_SERVICE" "On-Access Interceptor"
 check_service "clam-watcher.service" "EDR Active Response Watcher"
 check_service "clam-cleanup.timer" "7-Day Quarantine Retention"
+check_service "clam-ips-watcher.service" "Active IPS Auto-Ban Watcher"
+check_service "suricata.service" "Suricata Network IDS Engine"
 echo "----------------------------------------------------------"
-echo "Command: clam-status | clam-start | clam-stop | clam-restore | clamav-edr-ui"
+if command -v clam-webfilter >/dev/null 2>&1; then
+    wf_state=$(clam-webfilter status 2>/dev/null | sed -n 's/^STATE=//p')
+    echo "Web Filter (/etc/hosts)       : ${wf_state:-UNKNOWN}"
+fi
+if command -v clam-appfilter >/dev/null 2>&1; then
+    af_state=$(clam-appfilter status 2>/dev/null | sed -n 's/^APPFILTER_STATE=//p')
+    echo "Apps Filter (nftables)        : ${af_state:-UNKNOWN}"
+fi
+echo "----------------------------------------------------------"
+echo "Command: clam-status | clam-start | clam-stop | clam-restore"
+echo "Ultimate: clam-webfilter | clam-appfilter | clam-ids | clamav-edr-ui"
 echo "=========================================================="

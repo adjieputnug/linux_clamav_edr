@@ -3,7 +3,7 @@
 # Linux ClamAV EDR - Universal Automated Installer
 # Repository : https://github.com/adjieputnug/linux_clamav_edr
 # License    : MIT License (see LICENSE)
-# Upstream   : ClamAV (https://www.clamav.net/, GPL-2.0) | PyQt5 / Qt (GPL-3.0)
+# Upstream   : ClamAV (https://www.clamav.net/, GPL-2.0) | egui/eframe, ksni, rfd (MIT / Apache-2.0)
 # ==============================================================================
 
 set -u
@@ -129,10 +129,10 @@ for bin in clamd clamonacc freshclam zip unzip; do
 done
 
 if [ "$NEED_INSTALL" = true ]; then
-    echo "Memasang paket ClamAV, Zip/Unzip, Notifikasi, dan Desktop UI via $PKG_MGR..."
+    echo "Memasang paket ClamAV, Zip/Unzip, dan Notifikasi via $PKG_MGR..."
     case "$PKG_MGR" in
         rpm-ostree)
-            rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify python3-qt5
+            rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify
             echo "=========================================================="
             echo "⚠️  TAHAP 1 SELESAI (OS IMMUTABLE): REBOOT DIPERLUKAN ⚠️"
             echo "Paket telah ditanamkan ke layer rpm-ostree. Jalankan:"
@@ -142,31 +142,19 @@ if [ "$NEED_INSTALL" = true ]; then
             exit 0
             ;;
         dnf)
-            dnf install -y clamav clamd clamav-update zip unzip libnotify python3-qt5 || \
-                dnf install -y clamav clamd clamav-update zip unzip libnotify python3-pyqt5
+            dnf install -y clamav clamd clamav-update zip unzip libnotify
             ;;
         apt)
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin python3-pyqt5
+            DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin
             ;;
         pacman)
-            pacman -Sy --noconfirm --needed clamav zip unzip libnotify python-pyqt5
+            pacman -Sy --noconfirm --needed clamav zip unzip libnotify
             ;;
         zypper)
-            zypper --non-interactive install clamav zip unzip libnotify-tools python3-qt5 || \
-                zypper --non-interactive install clamav zip unzip libnotify-tools python3-PyQt5
+            zypper --non-interactive install clamav zip unzip libnotify-tools
             ;;
     esac
-else
-    # Pastikan library UI Python juga tersedia jika memungkinkan
-    if ! python3 -c "import PyQt5" 2>/dev/null && ! python3 -c "import PyQt6" 2>/dev/null; then
-        case "$PKG_MGR" in
-            dnf) dnf install -y python3-qt5 2>/dev/null || true ;;
-            apt) apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pyqt5 2>/dev/null || true ;;
-            pacman) pacman -S --noconfirm --needed python-pyqt5 2>/dev/null || true ;;
-            zypper) zypper --non-interactive install python3-qt5 2>/dev/null || true ;;
-        esac
-    fi
 fi
 
 # Resolve path binary, konfigurasi, socket, dan unit systemd sesuai distro
@@ -505,16 +493,40 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-# [TAHAP 8] Instalasi Command CLI & Desktop UI + System Tray
-echo "[8/9] Memasang command CLI (clam-start, clam-stop, clam-status, clam-restore) & Desktop UI..."
+# [TAHAP 8] Instalasi Command CLI, Modul Ultimate Filter/IDS, & Native Rust Desktop UI
+echo "[8/9] Memasang command CLI (clam-start, clam-stop, clam-status, clam-restore, clam-webfilter, clam-appfilter, clam-ids) & Rust Desktop UI..."
 
 install -m 755 "$SCRIPT_DIR/clam-start.sh" /usr/local/bin/clam-start
 install -m 755 "$SCRIPT_DIR/clam-stop.sh" /usr/local/bin/clam-stop
 install -m 755 "$SCRIPT_DIR/clam-status.sh" /usr/local/bin/clam-status
 install -m 755 "$SCRIPT_DIR/clam-restore.sh" /usr/local/bin/clam-restore
+install -m 755 "$SCRIPT_DIR/clam-webfilter.sh" /usr/local/bin/clam-webfilter
+install -m 755 "$SCRIPT_DIR/clam-appfilter.sh" /usr/local/bin/clam-appfilter
+install -m 755 "$SCRIPT_DIR/clam-ids.sh" /usr/local/bin/clam-ids
 
-if [ -f "$SCRIPT_DIR/clamav-edr-ui.py" ]; then
-    install -m 755 "$SCRIPT_DIR/clamav-edr-ui.py" /usr/local/bin/clamav-edr-ui
+UI_INSTALLED=false
+if [ -x "$SCRIPT_DIR/ui/target/release/clamav-edr-ui" ]; then
+    install -m 755 "$SCRIPT_DIR/ui/target/release/clamav-edr-ui" /usr/local/bin/clamav-edr-ui
+    UI_INSTALLED=true
+elif [ -f "$SCRIPT_DIR/ui/Cargo.toml" ] && command -v cargo &> /dev/null; then
+    echo "Membangun binary native Rust UI (clamav-edr-ui)..."
+    (cd "$SCRIPT_DIR/ui" && cargo build --release) && \
+        install -m 755 "$SCRIPT_DIR/ui/target/release/clamav-edr-ui" /usr/local/bin/clamav-edr-ui && \
+        UI_INSTALLED=true
+elif [ "$(uname -m)" = "x86_64" ] && command -v curl &> /dev/null; then
+    echo "Mengunduh pre-built Rust UI binary (x86_64) dari GitHub Release..."
+    if curl -fsSL "https://github.com/adjieputnug/linux_clamav_edr/releases/latest/download/clamav-edr-ui-linux-x86_64" -o /tmp/clamav-edr-ui.dl; then
+        install -m 755 /tmp/clamav-edr-ui.dl /usr/local/bin/clamav-edr-ui
+        rm -f /tmp/clamav-edr-ui.dl
+        UI_INSTALLED=true
+    fi
+fi
+
+if [ "$UI_INSTALLED" = true ]; then
+    if [ -f "$SCRIPT_DIR/assets/clamav-edr.svg" ]; then
+        install -Dm 644 "$SCRIPT_DIR/assets/clamav-edr.svg" /usr/share/icons/hicolor/scalable/apps/clamav-edr.svg
+        gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+    fi
 
     mkdir -p /usr/share/applications
     cat << 'EOF' > /usr/share/applications/clamav-edr.desktop
@@ -523,7 +535,8 @@ Type=Application
 Name=Linux ClamAV EDR
 Comment=Real-Time ClamAV On-Access Prevention & Quarantine Control Center
 Exec=/usr/local/bin/clamav-edr-ui
-Icon=security-high
+Icon=clamav-edr
+StartupWMClass=clamav-edr
 Terminal=false
 Categories=System;Security;Utility;
 Keywords=antivirus;clamav;edr;security;malware;
@@ -537,7 +550,8 @@ Type=Application
 Name=Linux ClamAV EDR Tray
 Comment=Start Linux ClamAV EDR in the system tray
 Exec=/usr/local/bin/clamav-edr-ui --tray
-Icon=security-high
+Icon=clamav-edr
+StartupWMClass=clamav-edr
 Terminal=false
 X-GNOME-Autostart-enabled=true
 EOF
@@ -546,7 +560,7 @@ EOF
 
     update-desktop-database /usr/share/applications 2>/dev/null || true
 else
-    echo "⚠️  clamav-edr-ui.py tidak ditemukan di $SCRIPT_DIR; melewati instalasi UI."
+    echo "⚠️  Binary clamav-edr-ui belum tersedia; melewati instalasi Desktop UI."
 fi
 
 # [TAHAP 9] Eksekusi & Orkestrasi Akhir
@@ -581,6 +595,7 @@ echo "Distro  : $DISTRO_NAME"
 echo "Status  :"
 systemctl is-active "$FRESHCLAM_SERVICE" "$CLAMD_SERVICE" "$CLAMONACC_SERVICE" clam-watcher.service clam-cleanup.timer
 echo "CLI     : clam-status | clam-start | clam-stop | clam-restore"
+echo "Ultimate: clam-webfilter | clam-appfilter | clam-ids"
 echo "GUI/Tray: clamav-edr-ui (atau menu aplikasi 'Linux ClamAV EDR')"
 echo "Karantina: $USER_HOME/clamav_quarantine (ZIP pass: infected)"
 echo "Restore  : $USER_HOME/clamav_restored"
