@@ -150,7 +150,7 @@ apply_hosts_block() {
     cp "$HOSTS_FILE" "$tmp_hosts"
     {
         echo "$BEGIN_MARKER"
-        echo "# Managed by clam-webfilter (Linux ClamAV EDR Ultimate Edition)"
+        echo "# Managed by clam-webfilter (Linux ClamAV EDR)"
         awk '{ print "0.0.0.0 " $0 }' "$tmp_combined"
         echo "$END_MARKER"
     } >> "$tmp_hosts"

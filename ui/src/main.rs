@@ -1915,7 +1915,7 @@ fn main() {
     };
 
     if let Err(e) = eframe::run_native(
-        "Linux ClamAV EDR Ultimate — Security Control Center",
+        "Linux ClamAV EDR — Security Control Center",
         native_options,
         Box::new(|_cc| Ok(Box::new(ClamAVEdrApp::new()))),
     ) {
