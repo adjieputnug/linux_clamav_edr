@@ -493,8 +493,8 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-# [TAHAP 8] Instalasi Command CLI, Modul Filter/IDS, & Native Rust Desktop UI
-echo "[8/9] Memasang command CLI (clam-start, clam-stop, clam-status, clam-restore, clam-webfilter, clam-appfilter, clam-ids) & Rust Desktop UI..."
+# [TAHAP 8] Instalasi Command CLI, Modul Filter/Firewall/IDS, & Native Rust Desktop UI
+echo "[8/9] Memasang command CLI (clam-start, clam-stop, clam-status, clam-restore, clam-webfilter, clam-appfilter, clam-firewall, clam-ids) & Rust Desktop UI..."
 
 install -m 755 "$SCRIPT_DIR/clam-start.sh" /usr/local/bin/clam-start
 install -m 755 "$SCRIPT_DIR/clam-stop.sh" /usr/local/bin/clam-stop
@@ -502,6 +502,7 @@ install -m 755 "$SCRIPT_DIR/clam-status.sh" /usr/local/bin/clam-status
 install -m 755 "$SCRIPT_DIR/clam-restore.sh" /usr/local/bin/clam-restore
 install -m 755 "$SCRIPT_DIR/clam-webfilter.sh" /usr/local/bin/clam-webfilter
 install -m 755 "$SCRIPT_DIR/clam-appfilter.sh" /usr/local/bin/clam-appfilter
+install -m 755 "$SCRIPT_DIR/clam-firewall.sh" /usr/local/bin/clam-firewall
 install -m 755 "$SCRIPT_DIR/clam-ids.sh" /usr/local/bin/clam-ids
 
 UI_INSTALLED=false
@@ -595,7 +596,7 @@ echo "Distro  : $DISTRO_NAME"
 echo "Status  :"
 systemctl is-active "$FRESHCLAM_SERVICE" "$CLAMD_SERVICE" "$CLAMONACC_SERVICE" clam-watcher.service clam-cleanup.timer
 echo "CLI     : clam-status | clam-start | clam-stop | clam-restore"
-echo "Filter  : clam-webfilter | clam-appfilter | clam-ids"
+echo "Filter  : clam-webfilter | clam-appfilter | clam-firewall | clam-ids"
 echo "GUI/Tray: clamav-edr-ui (atau menu aplikasi 'Linux ClamAV EDR')"
 echo "Karantina: $USER_HOME/clamav_quarantine (ZIP pass: infected)"
 echo "Restore  : $USER_HOME/clamav_restored"

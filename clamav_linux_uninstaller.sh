@@ -59,6 +59,9 @@ echo ""
 # [TAHAP 1] Hentikan & Nonaktifkan Seluruh Layanan, UI, dan Timer
 echo "[1/7] Menghentikan dan menonaktifkan seluruh service, UI tray, & timer..."
 SERVICES=(
+    "clam-intel-update.timer"
+    "clam-intel-update.service"
+    "clam-firewall.service"
     "clam-ips-watcher.service"
     "suricata.service"
     "suricata-ids.service"
@@ -101,9 +104,13 @@ if [ -f /etc/hosts ] && grep -qF "# >>> CLAMAV-EDR-WEBFILTER BEGIN >>>" /etc/hos
     ' /etc/hosts > /etc/hosts.clamtmp && cat /etc/hosts.clamtmp > /etc/hosts && rm -f /etc/hosts.clamtmp
 fi
 if command -v nft >/dev/null 2>&1; then
+    nft delete table inet clamav_edr_firewall 2>/dev/null || true
     nft delete table inet clamav_edr_appfilter 2>/dev/null || true
     nft delete table inet clamav_edr_ips 2>/dev/null || true
 fi
+rm -f /etc/systemd/system/clam-intel-update.timer
+rm -f /etc/systemd/system/clam-intel-update.service
+rm -f /etc/systemd/system/clam-firewall.service
 rm -f /etc/systemd/system/clam-ips-watcher.service
 rm -f /etc/systemd/system/clam-watcher.service
 rm -f /etc/systemd/system/clam-cleanup.service
@@ -132,6 +139,7 @@ rm -f /usr/local/bin/clam-status
 rm -f /usr/local/bin/clam-restore
 rm -f /usr/local/bin/clam-webfilter
 rm -f /usr/local/bin/clam-appfilter
+rm -f /usr/local/bin/clam-firewall
 rm -f /usr/local/bin/clam-ids
 rm -f /usr/local/bin/clamav-edr-ui
 
@@ -141,6 +149,7 @@ rm -f "$USER_HOME/.local/bin/clam-status"
 rm -f "$USER_HOME/.local/bin/clam-restore"
 rm -f "$USER_HOME/.local/bin/clam-webfilter"
 rm -f "$USER_HOME/.local/bin/clam-appfilter"
+rm -f "$USER_HOME/.local/bin/clam-firewall"
 rm -f "$USER_HOME/.local/bin/clam-ids"
 rm -f "$USER_HOME/.local/bin/clamav-edr-ui"
 
