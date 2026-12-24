@@ -315,7 +315,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env bash -c 'if [ -x $wf_bin ] && ($wf_bin status | grep -q "STATE=ENABLED"); then $wf_bin update; fi; if [ -x $ids_bin ]; then $ids_bin update-intel; fi'
+ExecStart=/usr/bin/env bash -c 'if [ -x $wf_bin ]; then if $wf_bin status | grep -q "STATE=ENABLED"; then $wf_bin update; fi; $wf_bin renew-ca-if-needed; fi; if [ -x $ids_bin ]; then $ids_bin update-intel; fi'
 EOF
 
     cat > "$INTEL_TIMER" <<'EOF'

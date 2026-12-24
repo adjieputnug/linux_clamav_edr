@@ -118,10 +118,10 @@ echo "  Detected RAM    : ${TOTAL_RAM_MB} MB"
 echo "  Tuning Profile  : clamd=${CLAMD_MAX_THREADS}T | clamonacc=${ONACCESS_MAX_THREADS}T | MaxFile=${ONACCESS_MAX_FILESIZE}"
 echo "=========================================================="
 
-# [TAHAP 1] Cek dan Instalasi Paket (ClamAV, Utilities, & Cloudflare WARP)
-echo "[1/9] Memeriksa kebutuhan paket sistem (termasuk Cloudflare WARP)..."
+# [TAHAP 1] Cek dan Instalasi Paket (ClamAV, Utilities, NSS/CA Tools, & Cloudflare WARP)
+echo "[1/9] Memeriksa kebutuhan paket sistem (termasuk Cloudflare WARP & CA tools)..."
 NEED_INSTALL=false
-for bin in clamd clamonacc freshclam zip unzip warp-cli; do
+for bin in clamd clamonacc freshclam zip unzip openssl certutil warp-cli; do
     if ! command -v "$bin" &> /dev/null; then
         NEED_INSTALL=true
         break
@@ -171,8 +171,8 @@ if [ "$NEED_INSTALL" = true ]; then
     echo "Memasang paket ClamAV, Zip/Unzip, Notifikasi, & Cloudflare WARP via $PKG_MGR..."
     case "$PKG_MGR" in
         rpm-ostree)
-            rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify cloudflare-warp || \
-                rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify
+            rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify openssl nss-tools cloudflare-warp || \
+                rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify openssl nss-tools
             echo "=========================================================="
             echo "⚠️  TAHAP 1 SELESAI (OS IMMUTABLE): REBOOT DIPERLUKAN ⚠️"
             echo "Paket telah ditanamkan ke layer rpm-ostree. Jalankan:"
@@ -182,22 +182,22 @@ if [ "$NEED_INSTALL" = true ]; then
             exit 0
             ;;
         dnf)
-            dnf install -y clamav clamd clamav-update zip unzip libnotify cloudflare-warp || \
-                dnf install -y clamav clamd clamav-update zip unzip libnotify
+            dnf install -y clamav clamd clamav-update zip unzip libnotify openssl nss-tools cloudflare-warp || \
+                dnf install -y clamav clamd clamav-update zip unzip libnotify openssl nss-tools
             ;;
         apt)
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin cloudflare-warp || \
-                DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin
+            DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin openssl libnss3-tools cloudflare-warp || \
+                DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin openssl libnss3-tools
             ;;
         pacman)
-            pacman -Sy --noconfirm --needed clamav zip unzip libnotify
+            pacman -Sy --noconfirm --needed clamav zip unzip libnotify openssl nss
             if ! command -v warp-cli &> /dev/null; then
                 echo "ℹ️  Arch Linux: Cloudflare WARP tersedia di AUR (cloudflare-warp-bin), pasang opsional via yay/paru."
             fi
             ;;
         zypper)
-            zypper --non-interactive install clamav zip unzip libnotify-tools
+            zypper --non-interactive install clamav zip unzip libnotify-tools openssl mozilla-nss-tools
             zypper --non-interactive install cloudflare-warp 2>/dev/null || true
             ;;
     esac
@@ -636,6 +636,8 @@ systemctl start clam-watcher.service
 systemctl start "$CLAMONACC_SERVICE"
 systemctl start clam-cleanup.timer
 systemctl enable --now warp-svc.service 2>/dev/null || true
+echo "Memasang Sinkhole-CA ke trust store sistem & seluruh browser..."
+/usr/local/bin/clam-webfilter setup-ca || true
 
 echo "=========================================================="
 echo "✅ INSTALASI & KONFIGURASI CLAMAV EDR SELESAI TOTAL!      "
