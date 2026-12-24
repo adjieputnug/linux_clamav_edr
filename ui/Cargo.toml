@@ -1,6 +1,6 @@
 [package]
 name = "clamav-edr-ui"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight native Rust UI & System Tray for Linux ClamAV EDR"

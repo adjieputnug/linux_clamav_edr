@@ -59,6 +59,7 @@ echo ""
 # [TAHAP 1] Hentikan & Nonaktifkan Seluruh Layanan, UI, dan Timer
 echo "[1/7] Menghentikan dan menonaktifkan seluruh service, UI tray, & timer..."
 SERVICES=(
+    "clam-blockpage.service"
     "clam-intel-update.timer"
     "clam-intel-update.service"
     "clam-firewall.service"
@@ -108,6 +109,7 @@ if command -v nft >/dev/null 2>&1; then
     nft delete table inet clamav_edr_appfilter 2>/dev/null || true
     nft delete table inet clamav_edr_ips 2>/dev/null || true
 fi
+rm -f /etc/systemd/system/clam-blockpage.service
 rm -f /etc/systemd/system/clam-intel-update.timer
 rm -f /etc/systemd/system/clam-intel-update.service
 rm -f /etc/systemd/system/clam-firewall.service

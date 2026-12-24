@@ -14,6 +14,9 @@ FEED_CACHE="$DATA_DIR/webfilter-domains.txt"
 META_FILE="$DATA_DIR/webfilter.meta"
 INTEL_SERVICE="/etc/systemd/system/clam-intel-update.service"
 INTEL_TIMER="/etc/systemd/system/clam-intel-update.timer"
+BLOCKPAGE_UNIT="clam-blockpage.service"
+BLOCKPAGE_SERVICE="/etc/systemd/system/$BLOCKPAGE_UNIT"
+SINKHOLE_IP="127.0.0.2"
 HOSTS_FILE="/etc/hosts"
 BEGIN_MARKER="# >>> CLAMAV-EDR-WEBFILTER BEGIN >>>"
 END_MARKER="# <<< CLAMAV-EDR-WEBFILTER END <<<"
@@ -124,55 +127,104 @@ download_url_into() {
     fi
 }
 
-fetch_feeds() {
-    ensure_dirs
-    load_categories
-
-    local tmp_raw tmp_clean
-    tmp_raw="$(mktemp)"
-    tmp_clean="$(mktemp)"
-
-    if [[ "${malware_phishing}" == "1" ]]; then
-        download_url_into "URLhaus Mirror (Malware)" "$URLHAUS_HOSTFILE" "$tmp_raw"
-        download_url_into "Phishing Filter" "$PHISHING_FILTER" "$tmp_raw"
-        download_url_into "Phishing Army" "$PHISHING_ARMY" "$tmp_raw"
+normalize_feed_file() {
+    local raw_in="$1" clean_out="$2"
+    if [[ ! -s "$raw_in" ]]; then
+        : > "$clean_out"
+        chmod 644 "$clean_out"
+        return 0
     fi
-    if [[ "${c2_botnet}" == "1" ]]; then
-        download_url_into "Firebog RPiList Malware/C2" "$C2_MALWARE_HOSTS" "$tmp_raw"
-    fi
-    if [[ "${cryptomining}" == "1" ]]; then
-        download_url_into "NoCoin (Cryptomining)" "$NOCOIN_HOSTS" "$tmp_raw"
-    fi
-    if [[ "${ads_trackers}" == "1" ]]; then
-        download_url_into "StevenBlack Unified (Ads & Trackers)" "$STEVENBLACK_ADS" "$tmp_raw"
-    fi
-    if [[ "${adult_gambling}" == "1" ]]; then
-        download_url_into "StevenBlack (Gambling & Adult)" "$STEVENBLACK_ADULT" "$tmp_raw"
-    fi
-
-    # Normalize lines from hostfile ("0.0.0.0 domain" / "127.0.0.1 domain") or plain domain lists
     awk '
         {
             sub(/\r$/, "");
             sub(/#.*/, "");
             gsub(/^[ \t]+|[ \t]+$/, "");
             if ($0 == "") next;
-            if ($1 == "0.0.0.0" || $1 == "127.0.0.1") {
+            if ($1 == "0.0.0.0" || $1 == "127.0.0.1" || $1 == "127.0.0.2") {
                 if (NF >= 2) print tolower($2);
             } else if (NF == 1) {
                 print tolower($1);
             }
         }
-    ' "$tmp_raw" | grep -E '^[a-z0-9.-]+\.[a-z]{2,}$' | grep -vE '^(localhost|localhost\.localdomain|local|ip6-localhost|ip6-loopback)$' | sort -u > "$tmp_clean"
+    ' "$raw_in" | grep -E '^[a-z0-9.-]+\.[a-z]{2,}$' | grep -vE '^(localhost|localhost\.localdomain|local|ip6-localhost|ip6-loopback)$' | LC_ALL=C sort -u > "$clean_out"
+    chmod 644 "$clean_out"
+}
 
-    mv "$tmp_clean" "$FEED_CACHE"
+fetch_category_into() {
+    local enabled="$1" cat_key="$2"
+    shift 2
+    local out_file="$DATA_DIR/cat-${cat_key}.txt"
+    if [[ "$enabled" != "1" ]]; then
+        : > "$out_file"
+        chmod 644 "$out_file"
+        return 0
+    fi
+
+    local tmp_raw
+    tmp_raw="$(mktemp)"
+    while (( $# >= 2 )); do
+        download_url_into "$1" "$2" "$tmp_raw"
+        shift 2
+    done
+    normalize_feed_file "$tmp_raw" "$out_file"
     rm -f "$tmp_raw"
+}
+
+fetch_feeds() {
+    ensure_dirs
+    load_categories
+
+    fetch_category_into "${malware_phishing}" "malware_phishing" \
+        "URLhaus Mirror (Malware)" "$URLHAUS_HOSTFILE" \
+        "Phishing Filter" "$PHISHING_FILTER" \
+        "Phishing Army" "$PHISHING_ARMY"
+
+    fetch_category_into "${c2_botnet}" "c2_botnet" \
+        "Firebog RPiList Malware/C2" "$C2_MALWARE_HOSTS"
+
+    fetch_category_into "${cryptomining}" "cryptomining" \
+        "NoCoin (Cryptomining)" "$NOCOIN_HOSTS"
+
+    fetch_category_into "${ads_trackers}" "ads_trackers" \
+        "StevenBlack Unified (Ads & Trackers)" "$STEVENBLACK_ADS"
+
+    fetch_category_into "${adult_gambling}" "adult_gambling" \
+        "StevenBlack (Gambling & Adult)" "$STEVENBLACK_ADULT"
+
+    LC_ALL=C sort -u "$DATA_DIR"/cat-*.txt > "$FEED_CACHE"
     chmod 644 "$FEED_CACHE"
     date '+%Y-%m-%d %H:%M:%S' > "$META_FILE"
     chmod 644 "$META_FILE"
     local count
     count="$(wc -l < "$FEED_CACHE" 2>/dev/null || echo 0)"
-    echo "Updated feed cache: $count unique domains across enabled CIS categories."
+    echo "Updated feed cache: $count unique domains across enabled categories."
+}
+
+ensure_blockpage_service() {
+    local ui_bin=""
+    if [[ -x /usr/local/bin/clamav-edr-ui ]]; then
+        ui_bin="/usr/local/bin/clamav-edr-ui"
+    elif command -v clamav-edr-ui >/dev/null 2>&1; then
+        ui_bin="$(command -v clamav-edr-ui)"
+    fi
+    [[ -n "$ui_bin" ]] || return 0
+
+    cat > "$BLOCKPAGE_SERVICE" <<EOF
+[Unit]
+Description=Linux ClamAV EDR Local Web Filter Block Page Server (127.0.0.2:80)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$ui_bin --blockpage
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$BLOCKPAGE_UNIT" >/dev/null 2>&1 || true
 }
 
 apply_hosts_block() {
@@ -188,12 +240,12 @@ apply_hosts_block() {
     {
         [[ -f "$FEED_CACHE" ]] && cat "$FEED_CACHE"
         [[ -f "$BLACKLIST_FILE" ]] && grep -vE '^[[:space:]]*(#|$)' "$BLACKLIST_FILE" | tr '[:upper:]' '[:lower:]' || true
-    } | sort -u > "$tmp_combined"
+    } | LC_ALL=C sort -u > "$tmp_combined"
 
     if [[ -s "$WHITELIST_FILE" ]]; then
         local tmp_wl
         tmp_wl="$(mktemp)"
-        grep -vE '^[[:space:]]*(#|$)' "$WHITELIST_FILE" | tr '[:upper:]' '[:lower:]' | sort -u > "$tmp_wl" || true
+        grep -vE '^[[:space:]]*(#|$)' "$WHITELIST_FILE" | tr '[:upper:]' '[:lower:]' | LC_ALL=C sort -u > "$tmp_wl" || true
         if [[ -s "$tmp_wl" ]]; then
             grep -vxFf "$tmp_wl" "$tmp_combined" > "${tmp_combined}.filtered" || true
             mv "${tmp_combined}.filtered" "$tmp_combined"
@@ -206,7 +258,7 @@ apply_hosts_block() {
     {
         echo "$BEGIN_MARKER"
         echo "# Managed by clam-webfilter (Linux ClamAV EDR)"
-        awk '{ print "0.0.0.0 " $0 }' "$tmp_combined"
+        awk -v ip="$SINKHOLE_IP" '{ print ip " " $0 }' "$tmp_combined"
         echo "$END_MARKER"
     } >> "$tmp_hosts"
 
@@ -215,8 +267,9 @@ apply_hosts_block() {
     local total
     total="$(wc -l < "$tmp_combined")"
     rm -f "$tmp_combined" "$tmp_hosts"
+    ensure_blockpage_service
     flush_dns_cache
-    echo "Web Filter enabled: blocking $total domains in $HOSTS_FILE."
+    echo "Web Filter enabled: blocking $total domains via $SINKHOLE_IP in $HOSTS_FILE."
 }
 
 is_enabled() {
@@ -271,7 +324,7 @@ cmd_status() {
         blocked="$(awk -v b="$BEGIN_MARKER" -v e="$END_MARKER" '
             $0 == b { inside=1; next }
             $0 == e { inside=0; next }
-            inside && /^0\.0\.0\.0 / { c++ }
+            inside && /^(0\.0\.0\.0|127\.0\.0\.2) / { c++ }
             END { print c+0 }
         ' "$HOSTS_FILE")"
     fi
@@ -340,6 +393,7 @@ main() {
         disable)
             require_root
             strip_hosts_block
+            systemctl disable --now "$BLOCKPAGE_UNIT" >/dev/null 2>&1 || true
             flush_dns_cache
             echo "Web Filter disabled."
             ;;
