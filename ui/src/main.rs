@@ -2,7 +2,8 @@ use eframe::egui;
 use ksni::blocking::TrayMethods;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -495,6 +496,264 @@ fn run_tray_mode() {
 
     handle.shutdown();
     let _ = fs::remove_file(&pid_file);
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn file_contains_domain(path: &str, domain: &str, bare: Option<&str>) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {
+                let d = line.trim();
+                if d.is_empty() || d.starts_with('#') {
+                    continue;
+                }
+                if d.eq_ignore_ascii_case(domain) || bare.is_some_and(|b| d.eq_ignore_ascii_case(b)) {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+fn lookup_block_reason(domain: &str) -> (&'static str, &'static str, &'static str) {
+    let clean = domain.trim().to_ascii_lowercase();
+    let bare = clean.strip_prefix("www.");
+
+    if !clean.is_empty() {
+        if file_contains_domain("/etc/clamav-edr/webfilter-blacklist.txt", &clean, bare) {
+            return (
+                "Custom Blacklist",
+                "Daftar Hitam Lokal (/etc/clamav-edr/webfilter-blacklist.txt)",
+                "Domain ini ditambahkan secara manual ke daftar blokir pribadi oleh administrator sistem.",
+            );
+        }
+        let catalogs: [(&str, &str, &str, &str); 5] = [
+            (
+                "/var/lib/clamav-edr/cat-malware_phishing.txt",
+                "Malware & Phishing",
+                "Curben Malware-Filter (URLhaus & Phishing mirrors) & Phishing Army",
+                "Situs ini teridentifikasi menyebarkan malware, skrip berbahaya, atau halaman penipuan phishing.",
+            ),
+            (
+                "/var/lib/clamav-edr/cat-c2_botnet.txt",
+                "Botnet C2 & Threat Intel",
+                "Firebog RPiList Malware & Threat Intelligence",
+                "Domain ini terindikasi sebagai infrastruktur Command & Control (C2) botnet atau host malware aktif.",
+            ),
+            (
+                "/var/lib/clamav-edr/cat-cryptomining.txt",
+                "Cryptomining",
+                "NoCoin (adblock-nocoin-list)",
+                "Situs atau skrip ini menjalankan penambangan kripto di browser (cryptojacking) tanpa izin pengguna.",
+            ),
+            (
+                "/var/lib/clamav-edr/cat-ads_trackers.txt",
+                "Ads & Trackers",
+                "StevenBlack Unified Hosts",
+                "Domain ini terdaftar sebagai server pelacak privasi (tracker), telemetri, atau iklan agresif.",
+            ),
+            (
+                "/var/lib/clamav-edr/cat-adult_gambling.txt",
+                "Adult & Gambling",
+                "StevenBlack Gambling & Adult Hosts",
+                "Situs ini termasuk dalam kategori konten terlarang (perjudian / dewasa) sesuai kebijakan Web Filter.",
+            ),
+        ];
+
+        for (path, category, reference, reason) in catalogs {
+            if file_contains_domain(path, &clean, bare) {
+                return (category, reference, reason);
+            }
+        }
+    }
+
+    (
+        "Web Filter Blocklist",
+        "Linux ClamAV EDR Threat Feed Cache (/var/lib/clamav-edr/webfilter-domains.txt)",
+        "Domain ini diarahkan ke 127.0.0.2 oleh ClamAV EDR Web Filter untuk mencegah koneksi berisiko.",
+    )
+}
+
+fn handle_blockpage_client(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut buf = [0u8; 4096];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = req.lines();
+    let request_line = lines.next().unwrap_or("");
+    let raw_target = request_line.split_whitespace().nth(1).unwrap_or("/");
+
+    if raw_target == "/favicon.ico" {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M32 4L8 14v18c0 15.5 10.2 28.4 24 32 13.8-3.6 24-16.5 24-32V14L32 4z" fill="#dc2626"/><path d="M22 22l20 20M42 22L22 42" stroke="#fff" stroke-width="5" stroke-linecap="round"/></svg>"##;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            svg.len(),
+            svg
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let mut host = String::from("unknown-host");
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("host") {
+                let h = v.trim();
+                host = h.split(':').next().unwrap_or(h).to_string();
+                break;
+            }
+        }
+    }
+
+    let (path_only, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
+
+    let mut query_domain = None;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "domain" && !v.trim().is_empty() {
+                    query_domain = Some(v.trim().to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let target_domain = query_domain.unwrap_or_else(|| host.clone());
+    let full_url = if path_only == "/" {
+        format!("http://{target_domain}/")
+    } else {
+        format!("http://{target_domain}{path_only}")
+    };
+
+    let (category, reference, reason) = lookup_block_reason(&target_domain);
+
+    let esc_url = html_escape(&full_url);
+    let esc_dom = html_escape(&target_domain);
+    let esc_cat = html_escape(category);
+    let esc_ref = html_escape(reference);
+    let esc_reason = html_escape(reason);
+
+    let body = format!(
+        r##"<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Diblokir — Linux ClamAV EDR</title>
+  <style>
+    :root {{ color-scheme: dark; }}
+    body {{
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #0f172a; color: #e2e8f0; min-height: 100vh;
+      display: flex; align-items: center; justify-content: center; padding: 24px;
+    }}
+    .card {{
+      max-width: 680px; width: 100%; background: #1e293b;
+      border: 1px solid #334155; border-top: 5px solid #dc2626;
+      border-radius: 12px; padding: 28px 32px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    }}
+    .header {{ display: flex; align-items: center; gap: 16px; margin-bottom: 18px; }}
+    .badge {{
+      display: inline-block; background: #7f1d1d; color: #fecaca;
+      border: 1px solid #ef4444; padding: 4px 12px; border-radius: 999px;
+      font-size: 13px; font-weight: 700; letter-spacing: 0.3px;
+    }}
+    h1 {{ margin: 0 0 6px 0; font-size: 22px; color: #f8fafc; }}
+    p.sub {{ margin: 0; color: #94a3b8; font-size: 14px; }}
+    .info {{
+      width: 100%; border-collapse: collapse; margin: 20px 0;
+      background: #0f172a; border-radius: 8px; overflow: hidden;
+    }}
+    .info td {{
+      padding: 11px 14px; border-bottom: 1px solid #1e293b; font-size: 14px; vertical-align: top;
+    }}
+    .info td.k {{ width: 165px; font-weight: 600; color: #94a3b8; }}
+    .info td.v {{ color: #f1f5f9; word-break: break-word; }}
+    code {{
+      background: #0f172a; padding: 2px 6px; border-radius: 4px;
+      color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+    }}
+    .footer {{ font-size: 13px; color: #94a3b8; line-height: 1.55; margin-top: 12px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <svg width="48" height="48" viewBox="0 0 64 64" aria-hidden="true">
+        <path d="M32 4L8 14v18c0 15.5 10.2 28.4 24 32 13.8-3.6 24-16.5 24-32V14L32 4z" fill="#dc2626"/>
+        <path d="M22 22l20 20M42 22L22 42" stroke="#ffffff" stroke-width="5" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <h1>Akses URL Diblokir oleh Linux ClamAV EDR</h1>
+        <p class="sub">Permintaan jaringan ke domain berisiko ini dicegah secara otomatis oleh Web Filter.</p>
+      </div>
+    </div>
+
+    <table class="info">
+      <tr><td class="k">URL / Target</td><td class="v"><code>{esc_url}</code></td></tr>
+      <tr><td class="k">Domain</td><td class="v"><code>{esc_dom}</code></td></tr>
+      <tr><td class="k">Kategori Blokir</td><td class="v"><span class="badge">{esc_cat}</span></td></tr>
+      <tr><td class="k">Referensi Sumber</td><td class="v">{esc_ref}</td></tr>
+      <tr><td class="k">Alasan Pemblokiran</td><td class="v">{esc_reason}</td></tr>
+    </table>
+
+    <div class="footer">
+      Jika Anda yakin situs ini aman (*false positive*), buka aplikasi <strong>Linux ClamAV EDR</strong> &rarr; tab <strong>Web Filter</strong> &rarr; masukkan <code>{esc_dom}</code> &rarr; klik <strong>Whitelist</strong>, atau jalankan:<br>
+      <code>sudo clam-webfilter allow {esc_dom}</code>
+    </div>
+  </div>
+</body>
+</html>"##
+    );
+
+    let resp = format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn run_blockpage_mode() {
+    let listener = match TcpListener::bind("127.0.0.2:80") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Failed to bind block page HTTP server on 127.0.0.2:80: {e}");
+            std::process::exit(1);
+        }
+    };
+    for stream in listener.incoming().flatten() {
+        thread::spawn(move || handle_blockpage_client(stream));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1791,6 +2050,11 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
+                    if ui.add(btn_primary("Preview Block Page")).clicked() {
+                        let _ = Command::new("xdg-open")
+                            .arg("http://127.0.0.2/?domain=coinhive.com")
+                            .spawn();
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -2418,13 +2682,19 @@ impl eframe::App for ClamAVEdrApp {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("Usage: clamav-edr-ui [--tray]");
-        println!("  --tray    Run lightweight system tray icon in background");
+        println!("Usage: clamav-edr-ui [--tray | --blockpage]");
+        println!("  --tray       Run lightweight system tray icon in background");
+        println!("  --blockpage  Run local Web Filter block page HTTP server (127.0.0.2:80)");
         return;
     }
 
     if args.iter().any(|a| a == "--tray") {
         run_tray_mode();
+        return;
+    }
+
+    if args.iter().any(|a| a == "--blockpage") {
+        run_blockpage_mode();
         return;
     }
 
