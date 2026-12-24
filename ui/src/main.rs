@@ -611,6 +611,34 @@ fn parse_kv_output(raw: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
+fn styled_btn(label: &str, fill: egui::Color32, bold: bool) -> egui::Button<'static> {
+    let mut text = egui::RichText::new(label).color(egui::Color32::WHITE);
+    if bold {
+        text = text.strong();
+    }
+    egui::Button::new(text).fill(fill)
+}
+
+fn btn_success(label: &str) -> egui::Button<'static> {
+    styled_btn(label, egui::Color32::from_rgb(22, 163, 74), true)
+}
+
+fn btn_danger(label: &str) -> egui::Button<'static> {
+    styled_btn(label, egui::Color32::from_rgb(220, 38, 38), true)
+}
+
+fn btn_primary(label: &str) -> egui::Button<'static> {
+    styled_btn(label, egui::Color32::from_rgb(37, 99, 235), true)
+}
+
+fn btn_warning(label: &str) -> egui::Button<'static> {
+    styled_btn(label, egui::Color32::from_rgb(217, 119, 6), true)
+}
+
+fn btn_neutral(label: &str) -> egui::Button<'static> {
+    styled_btn(label, egui::Color32::from_rgb(71, 85, 105), false)
+}
+
 fn run_sync_output(cmd_name: &str, args: &[&str]) -> Option<String> {
     let bin = resolve_cmd(cmd_name);
     let out = Command::new(&bin).args(args).output().ok()?;
@@ -1258,18 +1286,18 @@ impl eframe::App for ClamAVEdrApp {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let busy = self.task_running.load(Ordering::SeqCst);
-                            if ui.add_enabled(!busy, egui::Button::new("Stop Protection")).clicked() {
+                            if ui.add_enabled(!busy, btn_danger("Stop Protection")).clicked() {
                                 self.run_privileged_command(
                                     vec![resolve_cmd("clam-stop")],
-                                    "Stopping ClamAV EDR services...",
+                                    "Stopping all ClamAV EDR, Filter, Firewall & IDS/IPS protections...",
                                     false,
                                     false,
                                 );
                             }
-                            if ui.add_enabled(!busy, egui::Button::new("Start Protection")).clicked() {
+                            if ui.add_enabled(!busy, btn_success("Start Protection")).clicked() {
                                 self.run_privileged_command(
                                     vec![resolve_cmd("clam-start")],
-                                    "Starting ClamAV EDR services...",
+                                    "Starting all ClamAV EDR, Filter, Firewall & IDS/IPS protections...",
                                     false,
                                     false,
                                 );
@@ -1279,18 +1307,10 @@ impl eframe::App for ClamAVEdrApp {
                 });
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.active_tab, Tab::Dashboard, "Dashboard");
                 ui.selectable_value(&mut self.active_tab, Tab::Scanner, "Manual Scanner");
-                if ui
-                    .selectable_value(&mut self.active_tab, Tab::Quarantine, "Quarantine")
-                    .clicked()
-                    && self.quarantine_items.lock().unwrap().is_empty()
-                {
-                    self.load_quarantine_list();
-                }
-                ui.selectable_value(&mut self.active_tab, Tab::Logs, "Live Logs");
-                ui.selectable_value(&mut self.active_tab, Tab::Exclusions, "Exclusions");
+                ui.selectable_value(&mut self.active_tab, Tab::Exclusions, "Scanner Exclusions");
                 if ui
                     .selectable_value(&mut self.active_tab, Tab::WebFilter, "Web Filter")
                     .clicked()
@@ -1315,6 +1335,14 @@ impl eframe::App for ClamAVEdrApp {
                 {
                     self.refresh_ids();
                 }
+                if ui
+                    .selectable_value(&mut self.active_tab, Tab::Quarantine, "Quarantine")
+                    .clicked()
+                    && self.quarantine_items.lock().unwrap().is_empty()
+                {
+                    self.load_quarantine_list();
+                }
+                ui.selectable_value(&mut self.active_tab, Tab::Logs, "Live Logs");
             });
             ui.add_space(2.0);
         });
@@ -1331,10 +1359,10 @@ impl eframe::App for ClamAVEdrApp {
                 egui::Grid::new("svc_grid")
                     .striped(true)
                     .num_columns(3)
-                    .spacing([18.0, 8.0])
+                    .spacing([18.0, 6.0])
                     .show(ui, |ui| {
                         ui.strong("Layer / Component");
-                        ui.strong("Systemd Unit");
+                        ui.strong("Unit / Mechanism");
                         ui.strong("Status");
                         ui.end_row();
 
@@ -1349,15 +1377,58 @@ impl eframe::App for ClamAVEdrApp {
                             ui.colored_label(color, st.to_uppercase());
                             ui.end_row();
                         }
+
+                        let green = egui::Color32::from_rgb(34, 197, 94);
+                        let amber = egui::Color32::from_rgb(245, 158, 11);
+
+                        ui.label("Web Filter (DNS / Hosts)");
+                        ui.monospace(format!("clam-webfilter ({} domains)", self.wf_blocked_domains));
+                        let wf_c = if self.wf_state == "ENABLED" { green } else { amber };
+                        ui.colored_label(wf_c, &self.wf_state);
+                        ui.end_row();
+
+                        ui.label("Apps Filter (App Isolation)");
+                        ui.monospace("nftables inet clamav_edr_appfilter");
+                        let af_c = if self.af_state == "ENABLED" { green } else { amber };
+                        ui.colored_label(af_c, &self.af_state);
+                        ui.end_row();
+
+                        ui.label("Endpoint Firewall");
+                        ui.monospace("clam-firewall.service");
+                        let fw_c = if self.fw_state == "ENABLED" { green } else { amber };
+                        ui.colored_label(fw_c, &self.fw_state);
+                        ui.end_row();
+
+                        let ids_enabled = self.ids_suri_state == "active" || self.ids_ips_state == "active";
+                        ui.label("Network IDS / Active IPS");
+                        ui.monospace(format!(
+                            "suricata={} | ips={}",
+                            self.ids_suri_state, self.ids_ips_state
+                        ));
+                        ui.colored_label(
+                            if ids_enabled { green } else { amber },
+                            if ids_enabled { "ENABLED" } else { "DISABLED" },
+                        );
+                        ui.end_row();
+
+                        ui.label("Cloudflare WARP Tunnel");
+                        ui.monospace(&self.ids_iface);
+                        let warp_c = if self.ids_warp_status == "connected" { green } else { amber };
+                        ui.colored_label(warp_c, self.ids_warp_status.to_uppercase());
+                        ui.end_row();
                     });
 
                 ui.add_space(10.0);
                 let busy = self.task_running.load(Ordering::SeqCst);
                 ui.horizontal(|ui| {
-                    if ui.button("Refresh Status").clicked() {
+                    if ui.add(btn_neutral("Refresh Status")).clicked() {
                         self.refresh_services();
+                        self.refresh_webfilter();
+                        self.refresh_appfilter();
+                        self.refresh_firewall();
+                        self.refresh_ids();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Restart Services")).clicked() {
+                    if ui.add_enabled(!busy, btn_warning("Restart ClamAV Services")).clicked() {
                         let script = format!(
                             "systemctl stop {} {} 2>/dev/null || true; systemctl restart {}; for i in $(seq 1 60); do [ -S {} ] && break; sleep 1; done; systemctl start {} {}",
                             shell_quote(&self.cfg.clamonacc_service),
@@ -1374,7 +1445,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Update Virus Signatures (freshclam)")).clicked() {
+                    if ui.add_enabled(!busy, btn_primary("Update Virus Signatures (freshclam)")).clicked() {
                         let script = format!(
                             "systemctl stop {} 2>/dev/null || true; freshclam; systemctl start {} 2>/dev/null || true; systemctl reload {} 2>/dev/null || true",
                             shell_quote(&self.cfg.freshclam_service),
@@ -1418,21 +1489,21 @@ impl eframe::App for ClamAVEdrApp {
                 ui.horizontal(|ui| {
                     ui.label("Target:");
                     ui.add(egui::TextEdit::singleline(&mut self.scan_target).desired_width(420.0));
-                    if ui.button("Select File...").clicked() {
+                    if ui.add(btn_neutral("Select File...")).clicked() {
                         if let Some(path) = rfd::FileDialog::new().set_directory(home_dir()).pick_file() {
                             self.scan_target = path.to_string_lossy().into_owned();
                         }
                     }
-                    if ui.button("Select Folder...").clicked() {
+                    if ui.add(btn_neutral("Select Folder...")).clicked() {
                         if let Some(path) = rfd::FileDialog::new().set_directory(home_dir()).pick_folder() {
                             self.scan_target = path.to_string_lossy().into_owned();
                         }
                     }
                     let scanning = self.scan_running.load(Ordering::SeqCst);
-                    if ui.add_enabled(!scanning, egui::Button::new("Start Scan")).clicked() {
+                    if ui.add_enabled(!scanning, btn_primary("Start Scan")).clicked() {
                         self.start_manual_scan();
                     }
-                    if ui.add_enabled(scanning, egui::Button::new("Cancel")).clicked() {
+                    if ui.add_enabled(scanning, btn_danger("Cancel")).clicked() {
                         self.cancel_manual_scan();
                     }
                 });
@@ -1457,12 +1528,12 @@ impl eframe::App for ClamAVEdrApp {
 
                 let busy = self.task_running.load(Ordering::SeqCst);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Load Quarantine List")).clicked() {
+                    if ui.add_enabled(!busy, btn_neutral("Load Quarantine List")).clicked() {
                         self.load_quarantine_list();
                     }
                     let has_sel = self.selected_quarantine.is_some();
                     if ui
-                        .add_enabled(!busy && has_sel, egui::Button::new("Restore to ~/clamav_restored"))
+                        .add_enabled(!busy && has_sel, btn_primary("Restore to ~/clamav_restored"))
                         .clicked()
                     {
                         if let Some(idx) = self.selected_quarantine {
@@ -1478,7 +1549,7 @@ impl eframe::App for ClamAVEdrApp {
                         }
                     }
                     if ui
-                        .add_enabled(!busy && has_sel, egui::Button::new("Delete Permanently"))
+                        .add_enabled(!busy && has_sel, btn_danger("Delete Permanently"))
                         .clicked()
                     {
                         if let Some(idx) = self.selected_quarantine {
@@ -1540,7 +1611,7 @@ impl eframe::App for ClamAVEdrApp {
                             }
                         });
                     ui.checkbox(&mut self.log_threats_only, "Threats Only (FOUND)");
-                    if ui.button("Refresh Logs").clicked() {
+                    if ui.add(btn_neutral("Refresh Logs")).clicked() {
                         refresh_clicked = true;
                     }
                 });
@@ -1562,10 +1633,10 @@ impl eframe::App for ClamAVEdrApp {
             Tab::Exclusions => {
                 let busy = self.task_running.load(Ordering::SeqCst);
                 ui.horizontal(|ui| {
-                    if ui.button("Reload from Config").clicked() {
+                    if ui.add(btn_neutral("Reload from Config")).clicked() {
                         self.reload_exclusions();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Add Folder Exclusion...")).clicked() {
+                    if ui.add_enabled(!busy, btn_primary("Add Folder Exclusion...")).clicked() {
                         if let Some(path) = rfd::FileDialog::new().set_directory(home_dir()).pick_folder() {
                             let canonical = fs::canonicalize(&path).unwrap_or(path);
                             let folder = canonical.to_string_lossy().trim_end_matches('/').to_string();
@@ -1597,7 +1668,7 @@ impl eframe::App for ClamAVEdrApp {
                         }
                     }
                     if ui
-                        .add_enabled(!busy && self.selected_exclusion.is_some(), egui::Button::new("Remove Selected"))
+                        .add_enabled(!busy && self.selected_exclusion.is_some(), btn_danger("Remove Selected"))
                         .clicked()
                     {
                         if let Some(idx) = self.selected_exclusion {
@@ -1671,11 +1742,11 @@ impl eframe::App for ClamAVEdrApp {
                     });
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Refresh").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(btn_neutral("Refresh")).clicked() {
                         self.refresh_webfilter();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Enable Web Filter")).clicked() {
+                    if ui.add_enabled(!busy, btn_success("Enable Web Filter")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), "enable".to_string()],
                             "Enabling DNS/Hosts Web Filter...",
@@ -1683,7 +1754,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Disable Web Filter")).clicked() {
+                    if ui.add_enabled(!busy, btn_danger("Disable Web Filter")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), "disable".to_string()],
                             "Disabling Web Filter...",
@@ -1691,25 +1762,21 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Update All Feeds")).clicked() {
+                    if ui.add_enabled(!busy, btn_primary("Update All Feeds")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), "update".to_string()],
-                            "Updating CIS threat feeds...",
+                            "Updating threat feeds...",
                             false,
                             false,
                         );
                     }
-                    let timer_btn = if self.wf_auto_update == "active" {
-                        "Disable Daily Auto-Update"
+                    let (timer_btn, timer_arg, timer_style) = if self.wf_auto_update == "active" {
+                        ("Disable Daily Auto-Update", "disable-autoupdate", btn_danger("Disable Daily Auto-Update"))
                     } else {
-                        "Enable Daily Auto-Update"
+                        ("Enable Daily Auto-Update", "enable-autoupdate", btn_success("Enable Daily Auto-Update"))
                     };
-                    let timer_arg = if self.wf_auto_update == "active" {
-                        "disable-autoupdate"
-                    } else {
-                        "enable-autoupdate"
-                    };
-                    if ui.add_enabled(!busy, egui::Button::new(timer_btn)).clicked() {
+                    let _ = timer_btn;
+                    if ui.add_enabled(!busy, timer_style).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), timer_arg.to_string()],
                             "Updating daily Threat Intel timer...",
@@ -1721,7 +1788,7 @@ impl eframe::App for ClamAVEdrApp {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("CIS Categories:");
+                    ui.strong("Filter Categories:");
                     let cats = [
                         ("Malware & Phishing", "malware_phishing", self.wf_cat_malware),
                         ("Botnet C2", "c2_botnet", self.wf_cat_c2),
@@ -1730,12 +1797,12 @@ impl eframe::App for ClamAVEdrApp {
                         ("Adult & Gambling", "adult_gambling", self.wf_cat_adult),
                     ];
                     for (label, key, enabled) in cats {
-                        let text = if enabled {
-                            format!("[ON] {label}")
+                        let btn = if enabled {
+                            btn_success(&format!("[ON] {label}"))
                         } else {
-                            format!("[OFF] {label}")
+                            btn_neutral(&format!("[OFF] {label}"))
                         };
-                        if ui.add_enabled(!busy, egui::Button::new(text)).clicked() {
+                        if ui.add_enabled(!busy, btn).clicked() {
                             let next = if enabled { "off" } else { "on" };
                             self.run_privileged_command(
                                 vec![
@@ -1757,7 +1824,7 @@ impl eframe::App for ClamAVEdrApp {
                     ui.label("Domain:");
                     ui.add(egui::TextEdit::singleline(&mut self.wf_domain_input).desired_width(260.0));
                     let dom = self.wf_domain_input.trim().to_string();
-                    if ui.add_enabled(!busy && !dom.is_empty(), egui::Button::new("Blacklist")).clicked() {
+                    if ui.add_enabled(!busy && !dom.is_empty(), btn_danger("Blacklist")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), "block".to_string(), dom.clone()],
                             &format!("Blacklisting {dom}..."),
@@ -1765,7 +1832,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy && !dom.is_empty(), egui::Button::new("Unblock")).clicked() {
+                    if ui.add_enabled(!busy && !dom.is_empty(), btn_neutral("Unblock")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), "unblock".to_string(), dom.clone()],
                             &format!("Removing {dom} from blacklist..."),
@@ -1773,7 +1840,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy && !dom.is_empty(), egui::Button::new("Whitelist")).clicked() {
+                    if ui.add_enabled(!busy && !dom.is_empty(), btn_primary("Whitelist")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-webfilter"), "allow".to_string(), dom.clone()],
                             &format!("Whitelisting {dom}..."),
@@ -1832,11 +1899,11 @@ impl eframe::App for ClamAVEdrApp {
                     });
 
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Refresh").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(btn_neutral("Refresh")).clicked() {
                         self.refresh_appfilter();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Enable Apps Filter")).clicked() {
+                    if ui.add_enabled(!busy, btn_success("Enable Apps Filter")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-appfilter"), "enable".to_string()],
                             "Enabling nftables Apps Filter...",
@@ -1844,7 +1911,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Disable Apps Filter")).clicked() {
+                    if ui.add_enabled(!busy, btn_danger("Disable Apps Filter")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-appfilter"), "disable".to_string()],
                             "Disabling Apps Filter...",
@@ -1853,7 +1920,7 @@ impl eframe::App for ClamAVEdrApp {
                         );
                     }
                     if self.af_opensnitch != "not-installed" {
-                        if ui.add_enabled(!busy, egui::Button::new("Start OpenSnitch")).clicked() {
+                        if ui.add_enabled(!busy, btn_success("Start OpenSnitch")).clicked() {
                             self.run_privileged_command(
                                 vec![resolve_cmd("clam-appfilter"), "opensnitch-start".to_string()],
                                 "Starting OpenSnitch daemon...",
@@ -1861,7 +1928,7 @@ impl eframe::App for ClamAVEdrApp {
                                 false,
                             );
                         }
-                        if ui.add_enabled(!busy, egui::Button::new("Stop OpenSnitch")).clicked() {
+                        if ui.add_enabled(!busy, btn_danger("Stop OpenSnitch")).clicked() {
                             self.run_privileged_command(
                                 vec![resolve_cmd("clam-appfilter"), "opensnitch-stop".to_string()],
                                 "Stopping OpenSnitch daemon...",
@@ -1877,7 +1944,7 @@ impl eframe::App for ClamAVEdrApp {
                     ui.label("IP / CIDR:");
                     ui.add(egui::TextEdit::singleline(&mut self.af_ip_input).desired_width(170.0));
                     let ip = self.af_ip_input.trim().to_string();
-                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Block IP")).clicked() {
+                    if ui.add_enabled(!busy && !ip.is_empty(), btn_danger("Block IP")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-appfilter"), "block-ip".to_string(), ip.clone()],
                             &format!("Blocking outbound IP {ip}..."),
@@ -1885,7 +1952,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Unblock IP")).clicked() {
+                    if ui.add_enabled(!busy && !ip.is_empty(), btn_neutral("Unblock IP")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-appfilter"), "unblock-ip".to_string(), ip.clone()],
                             &format!("Unblocking IP {ip}..."),
@@ -1908,7 +1975,7 @@ impl eframe::App for ClamAVEdrApp {
                     ui.add(egui::TextEdit::singleline(&mut self.af_port_input).desired_width(90.0));
                     let proto = protos[self.af_port_proto_idx].to_string();
                     let port = self.af_port_input.trim().to_string();
-                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Block Port")).clicked() {
+                    if ui.add_enabled(!busy && !port.is_empty(), btn_danger("Block Port")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-appfilter"), "block-port".to_string(), proto.clone(), port.clone()],
                             &format!("Blocking outbound {proto}/{port}..."),
@@ -1916,7 +1983,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Unblock Port")).clicked() {
+                    if ui.add_enabled(!busy && !port.is_empty(), btn_neutral("Unblock Port")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-appfilter"), "unblock-port".to_string(), proto.clone(), port.clone()],
                             &format!("Unblocking {proto}/{port}..."),
@@ -1930,7 +1997,7 @@ impl eframe::App for ClamAVEdrApp {
                     ui.label("Launch App Offline (no internet):");
                     ui.add(egui::TextEdit::singleline(&mut self.af_offline_cmd).desired_width(240.0));
                     let cmd_str = self.af_offline_cmd.trim().to_string();
-                    if ui.add_enabled(!cmd_str.is_empty(), egui::Button::new("Launch Isolated")).clicked() {
+                    if ui.add_enabled(!cmd_str.is_empty(), btn_primary("Launch Isolated")).clicked() {
                         let appfilter = resolve_cmd("clam-appfilter");
                         let parts: Vec<&str> = cmd_str.split_whitespace().collect();
                         if !parts.is_empty() {
@@ -1964,7 +2031,7 @@ impl eframe::App for ClamAVEdrApp {
                     .num_columns(2)
                     .spacing([18.0, 6.0])
                     .show(ui, |ui| {
-                        ui.strong("CIS Endpoint Firewall:");
+                        ui.strong("Endpoint Firewall:");
                         let color = if self.fw_state == "ENABLED" {
                             egui::Color32::from_rgb(34, 197, 94)
                         } else {
@@ -1988,18 +2055,18 @@ impl eframe::App for ClamAVEdrApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Refresh").clicked() {
+                    if ui.add(btn_neutral("Refresh")).clicked() {
                         self.refresh_firewall();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Enable Firewall")).clicked() {
+                    if ui.add_enabled(!busy, btn_success("Enable Firewall")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-firewall"), "enable".to_string()],
-                            "Enabling CIS Endpoint Firewall...",
+                            "Enabling Endpoint Firewall...",
                             false,
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Disable Firewall")).clicked() {
+                    if ui.add_enabled(!busy, btn_danger("Disable Firewall")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-firewall"), "disable".to_string()],
                             "Disabling Endpoint Firewall...",
@@ -2011,7 +2078,7 @@ impl eframe::App for ClamAVEdrApp {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("CIS Rules:");
+                    ui.strong("Firewall Rules:");
                     let toggles = [
                         ("Block ICMP Ping", "icmp", self.fw_block_icmp),
                         ("Block Inbound SSH (22)", "ssh", self.fw_block_ssh),
@@ -2019,12 +2086,12 @@ impl eframe::App for ClamAVEdrApp {
                         ("Anti-Port-Scan", "anti-portscan", self.fw_anti_portscan),
                     ];
                     for (label, key, on) in toggles {
-                        let txt = if on {
-                            format!("[ON] {label}")
+                        let btn = if on {
+                            btn_success(&format!("[ON] {label}"))
                         } else {
-                            format!("[OFF] {label}")
+                            btn_neutral(&format!("[OFF] {label}"))
                         };
-                        if ui.add_enabled(!busy, egui::Button::new(txt)).clicked() {
+                        if ui.add_enabled(!busy, btn).clicked() {
                             let next = if on { "off" } else { "on" };
                             self.run_privileged_command(
                                 vec![resolve_cmd("clam-firewall"), "toggle".to_string(), key.to_string(), next.to_string()],
@@ -2059,7 +2126,7 @@ impl eframe::App for ClamAVEdrApp {
                     let dir = dirs[self.fw_dir_idx].to_string();
                     let proto = protos[self.fw_proto_idx].to_string();
                     let port = self.fw_port_input.trim().to_string();
-                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Block Port")).clicked() {
+                    if ui.add_enabled(!busy && !port.is_empty(), btn_danger("Block Port")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-firewall"), "block-port".to_string(), dir.clone(), proto.clone(), port.clone()],
                             &format!("Blocking {dir} {proto}/{port}..."),
@@ -2067,7 +2134,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy && !port.is_empty(), egui::Button::new("Unblock Port")).clicked() {
+                    if ui.add_enabled(!busy && !port.is_empty(), btn_neutral("Unblock Port")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-firewall"), "unblock-port".to_string(), dir.clone(), proto.clone(), port.clone()],
                             &format!("Unblocking {dir} {proto}/{port}..."),
@@ -2081,7 +2148,7 @@ impl eframe::App for ClamAVEdrApp {
                     ui.label("IPv4 / CIDR:");
                     ui.add(egui::TextEdit::singleline(&mut self.fw_ip_input).desired_width(180.0));
                     let ip = self.fw_ip_input.trim().to_string();
-                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Block IP")).clicked() {
+                    if ui.add_enabled(!busy && !ip.is_empty(), btn_danger("Block IP")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-firewall"), "block-ip".to_string(), ip.clone()],
                             &format!("Blocking IP {ip}..."),
@@ -2089,7 +2156,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Unblock IP")).clicked() {
+                    if ui.add_enabled(!busy && !ip.is_empty(), btn_neutral("Unblock IP")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-firewall"), "unblock-ip".to_string(), ip.clone()],
                             &format!("Unblocking IP {ip}..."),
@@ -2112,11 +2179,21 @@ impl eframe::App for ClamAVEdrApp {
             }
             Tab::IdsIps => {
                 let busy = self.task_running.load(Ordering::SeqCst);
+                let ids_enabled = self.ids_suri_state == "active" || self.ids_ips_state == "active";
                 egui::Grid::new("ids_stats")
                     .striped(true)
                     .num_columns(2)
                     .spacing([18.0, 6.0])
                     .show(ui, |ui| {
+                        ui.strong("IDS / IPS State:");
+                        let color = if ids_enabled {
+                            egui::Color32::from_rgb(34, 197, 94)
+                        } else {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        };
+                        ui.colored_label(color, if ids_enabled { "ENABLED" } else { "DISABLED" });
+                        ui.end_row();
+
                         ui.strong("Suricata IDS Package:");
                         ui.monospace(&self.ids_suri_installed);
                         ui.end_row();
@@ -2148,10 +2225,10 @@ impl eframe::App for ClamAVEdrApp {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Refresh").clicked() {
+                    if ui.add(btn_neutral("Refresh")).clicked() {
                         self.refresh_ids();
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Setup Suricata + IPS")).clicked() {
+                    if ui.add_enabled(!busy, btn_primary("Setup Suricata + IPS")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-ids"), "setup".to_string()],
                             "Installing/configuring Suricata IDS & IPS watcher...",
@@ -2159,7 +2236,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Start IDS/IPS")).clicked() {
+                    if ui.add_enabled(!busy, btn_success("Start IDS/IPS")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-ids"), "start".to_string()],
                             "Starting Suricata IDS & IPS watcher...",
@@ -2167,7 +2244,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Stop IDS/IPS")).clicked() {
+                    if ui.add_enabled(!busy, btn_danger("Stop IDS/IPS")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-ids"), "stop".to_string()],
                             "Stopping Suricata IDS & IPS watcher...",
@@ -2175,7 +2252,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Update All C2 / SSLBL / ET Rules")).clicked() {
+                    if ui.add_enabled(!busy, btn_primary("Update All C2 / SSLBL / ET Rules")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-ids"), "update-intel".to_string()],
                             "Updating SSLBL/JA3, Feodo C2, Spamhaus DROP, & ET Open rules...",
@@ -2185,11 +2262,11 @@ impl eframe::App for ClamAVEdrApp {
                     }
                     if self.ids_warp_status != "not-installed" {
                         let (wbtn, wcmd) = if self.ids_warp_status == "connected" {
-                            ("Disconnect WARP", "warp-disconnect")
+                            (btn_danger("Disconnect WARP"), "warp-disconnect")
                         } else {
-                            ("Connect WARP", "warp-connect")
+                            (btn_success("Connect WARP"), "warp-connect")
                         };
-                        if ui.button(wbtn).clicked() {
+                        if ui.add(wbtn).clicked() {
                             let _ = Command::new(resolve_cmd("clam-ids")).arg(wcmd).spawn();
                             *self.status_bar.lock().unwrap() = format!("Executed clam-ids {wcmd}");
                         }
@@ -2201,7 +2278,7 @@ impl eframe::App for ClamAVEdrApp {
                     ui.label("IPv4 Address:");
                     ui.add(egui::TextEdit::singleline(&mut self.ids_ban_ip_input).desired_width(180.0));
                     let ip = self.ids_ban_ip_input.trim().to_string();
-                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Ban 24h")).clicked() {
+                    if ui.add_enabled(!busy && !ip.is_empty(), btn_danger("Ban 24h")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-ids"), "ban".to_string(), ip.clone()],
                             &format!("Banning {ip} for 24h..."),
@@ -2209,7 +2286,7 @@ impl eframe::App for ClamAVEdrApp {
                             false,
                         );
                     }
-                    if ui.add_enabled(!busy && !ip.is_empty(), egui::Button::new("Unban IP")).clicked() {
+                    if ui.add_enabled(!busy && !ip.is_empty(), btn_neutral("Unban IP")).clicked() {
                         self.run_privileged_command(
                             vec![resolve_cmd("clam-ids"), "unban".to_string(), ip.clone()],
                             &format!("Unbanning {ip}..."),
@@ -2265,8 +2342,8 @@ fn main() {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("clamav-edr")
-            .with_inner_size([920.0, 640.0])
-            .with_min_inner_size([720.0, 500.0])
+            .with_inner_size([1040.0, 680.0])
+            .with_min_inner_size([780.0, 540.0])
             .with_icon(Arc::new(egui::IconData {
                 rgba,
                 width: w,
