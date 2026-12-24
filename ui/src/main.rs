@@ -860,6 +860,11 @@ struct ClamAVEdrApp {
     ids_banned_ips: String,
     ids_alerts_text: String,
     ids_ban_ip_input: String,
+
+    capture_dir: Option<PathBuf>,
+    capture_step: usize,
+    capture_frames: u8,
+    capture_waiting: bool,
 }
 
 fn parse_kv_output(raw: &str) -> std::collections::HashMap<String, String> {
@@ -912,10 +917,16 @@ fn run_sync_output(cmd_name: &str, args: &[&str]) -> Option<String> {
 }
 
 impl ClamAVEdrApp {
-    fn new() -> Self {
+    fn new(capture_dir: Option<PathBuf>) -> Self {
         let cfg = load_env_config();
         let (protection_state, service_rows) = compute_protection_state(&cfg);
-        let default_scan = home_dir().join("Downloads").to_string_lossy().into_owned();
+        let default_scan = if capture_dir.is_some() {
+            "/home/user/Downloads".to_string()
+        } else {
+            home_dir().join("Downloads").to_string_lossy().into_owned()
+        };
+
+        let is_capture = capture_dir.is_some();
 
         let mut app = Self {
             cfg,
@@ -990,14 +1001,86 @@ impl ClamAVEdrApp {
             ids_banned_ips: "none".to_string(),
             ids_alerts_text: String::new(),
             ids_ban_ip_input: String::new(),
+            capture_dir,
+            capture_step: 0,
+            capture_frames: 0,
+            capture_waiting: false,
         };
         app.reload_exclusions();
-        app.refresh_logs();
         app.refresh_webfilter();
         app.refresh_appfilter();
         app.refresh_firewall();
         app.refresh_ids();
+        if is_capture {
+            app.apply_capture_sanitization();
+        } else {
+            app.refresh_logs();
+        }
         app
+    }
+
+    fn apply_capture_sanitization(&mut self) {
+        let real_home = home_dir().to_string_lossy().into_owned();
+        let canon_home = fs::canonicalize(home_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| real_home.clone());
+        let user = env::var("USER").unwrap_or_else(|_| "user".to_string());
+
+        let scrub = |s: &str| -> String {
+            let mut out = s.replace(&canon_home, "/home/user");
+            out = out.replace(&real_home, "/home/user");
+            if !user.is_empty() && user != "user" {
+                out = out.replace(&user, "user");
+            }
+            out
+        };
+
+        self.exclusions = self
+            .exclusions
+            .iter()
+            .map(|e| scrub(e))
+            .filter(|e| !e.contains("/Projects/") && !e.contains("sdxc"))
+            .collect();
+
+        *self.scan_output.lock().unwrap() = "\
+Scanning /home/user/Downloads...
+/home/user/Downloads/linux-app.tar.gz: OK
+/home/user/Downloads/document.pdf: OK
+
+----------- SCAN SUMMARY -----------
+Known viruses: 8712490
+Engine version: 1.4.x
+Scanned directories: 4
+Scanned files: 18
+Infected files: 0
+Data scanned: 42.15 MB
+Time: 1.842 sec (0 m 1 s)
+"
+        .to_string();
+
+        *self.quarantine_items.lock().unwrap() = vec![QuarantineItem {
+            name: "sample_eicar_test_20261225_001500.zip".to_string(),
+            size: "4.0K".to_string(),
+            mtime: "Dec 25 00:15".to_string(),
+        }];
+
+        *self.logs_text.lock().unwrap() = "\
+Dec 25 00:42:35 linux-host clamd[1240]: LibClamAV info: Bytecode engine initialized
+Dec 25 00:42:36 linux-host clamd[1240]: Limits: Global time limit set to 120000 milliseconds.
+Dec 25 00:42:38 linux-host clamonacc[1388]: ClamInotif: Watching '/home/user' recursively (fanotify prevention ON)
+Dec 25 00:42:40 linux-host clam-watcher[1402]: Monitoring real-time threats and auto-quarantine pipeline
+Dec 25 00:42:42 linux-host freshclam[1415]: ClamAV update process completed — signatures are up to date
+"
+        .to_string();
+
+        if self.ids_alerts_text.trim().is_empty()
+            || self.ids_alerts_text.contains("No Suricata eve.json")
+        {
+            self.ids_alerts_text = "\
+Suricata IDS & Active IPS monitoring active (interface: CloudflareWARP).
+No severity <= 2 network intrusion alerts triggered yet."
+                .to_string();
+        }
     }
 
     fn refresh_webfilter(&mut self) {
@@ -1488,6 +1571,67 @@ fn escape_regex_literal(s: &str) -> String {
 
 impl eframe::App for ClamAVEdrApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(dir) = self.capture_dir.clone() {
+            let capture_tabs: [(Tab, &str); 10] = [
+                (Tab::Dashboard, "01-dashboard.ppm"),
+                (Tab::Scanner, "02-manual-scanner.ppm"),
+                (Tab::Exclusions, "03-scanner-exclusions.ppm"),
+                (Tab::WebFilter, "04-web-filter.ppm"),
+                (Tab::AppsFilter, "05-apps-filter.ppm"),
+                (Tab::Firewall, "06-firewall.ppm"),
+                (Tab::IdsIps, "07-ids-ips.ppm"),
+                (Tab::Quarantine, "08-quarantine.ppm"),
+                (Tab::Logs, "09-live-logs.ppm"),
+                (Tab::About, "10-about.ppm"),
+            ];
+
+            let mut captured_img: Option<Arc<egui::ColorImage>> = None;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        captured_img = Some(Arc::clone(image));
+                    }
+                }
+            });
+
+            if let Some(img) = captured_img {
+                if let Some((_, fname)) = capture_tabs.get(self.capture_step) {
+                    let _ = fs::create_dir_all(&dir);
+                    let out_path = dir.join(fname);
+                    let [w, h] = img.size;
+                    let mut bytes = Vec::with_capacity(32 + w * h * 3);
+                    bytes.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                    for px in &img.pixels {
+                        bytes.push(px.r());
+                        bytes.push(px.g());
+                        bytes.push(px.b());
+                    }
+                    let _ = fs::write(out_path, bytes);
+                }
+                self.capture_step += 1;
+                self.capture_frames = 0;
+                self.capture_waiting = false;
+                if self.capture_step >= capture_tabs.len() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+
+            if self.capture_step < capture_tabs.len() {
+                self.active_tab = capture_tabs[self.capture_step].0;
+                if !self.capture_waiting {
+                    self.capture_frames += 1;
+                    if self.capture_frames >= 4 {
+                        self.capture_waiting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                            egui::UserData::default(),
+                        ));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
         if self.last_refresh.elapsed() >= Duration::from_secs(5) {
             self.refresh_services();
         }
@@ -1728,6 +1872,14 @@ impl eframe::App for ClamAVEdrApp {
                 });
 
                 ui.add_space(8.0);
+                let (quar_disp, rest_disp) = if self.capture_dir.is_some() {
+                    ("/home/user/clamav_quarantine".to_string(), "/home/user/clamav_restored".to_string())
+                } else {
+                    (
+                        home_dir().join("clamav_quarantine").display().to_string(),
+                        home_dir().join("clamav_restored").display().to_string(),
+                    )
+                };
                 ui.label(format!(
                     "Config: {}   |   Socket: {}   |   Quarantine: {}   |   Restored: {}",
                     if self.cfg.clamd_conf.is_empty() {
@@ -1736,8 +1888,8 @@ impl eframe::App for ClamAVEdrApp {
                         &self.cfg.clamd_conf
                     },
                     &self.cfg.clamd_sock,
-                    home_dir().join("clamav_quarantine").display(),
-                    home_dir().join("clamav_restored").display(),
+                    quar_disp,
+                    rest_disp,
                 ));
 
                 ui.add_space(6.0);
@@ -1786,9 +1938,13 @@ impl eframe::App for ClamAVEdrApp {
                 });
             }
             Tab::Quarantine => {
+                let q_path = if self.capture_dir.is_some() {
+                    "/home/user/clamav_quarantine".to_string()
+                } else {
+                    home_dir().join("clamav_quarantine").display().to_string()
+                };
                 ui.label(format!(
-                    "Quarantined files are encrypted (ZIP password: infected) inside {} (root-only). Listing, restoring, or deleting prompts for admin authentication.",
-                    home_dir().join("clamav_quarantine").display()
+                    "Quarantined files are encrypted (ZIP password: infected) inside {q_path} (root-only). Listing, restoring, or deleting prompts for admin authentication.",
                 ));
                 ui.add_space(6.0);
 
@@ -2698,8 +2854,13 @@ fn main() {
         return;
     }
 
+    let capture_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--capture-screenshots")
+        .map(|w| PathBuf::from(&w[1]));
+
     // Ensure background tray icon is running when Control Center is launched directly
-    if !is_tray_running() {
+    if capture_dir.is_none() && !is_tray_running() {
         if let Ok(exe) = env::current_exe() {
             let _ = Command::new(exe).arg("--tray").spawn();
         }
@@ -2725,7 +2886,7 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "Linux ClamAV EDR — Security Control Center",
         native_options,
-        Box::new(|_cc| Ok(Box::new(ClamAVEdrApp::new()))),
+        Box::new(move |_cc| Ok(Box::new(ClamAVEdrApp::new(capture_dir)))),
     ) {
         eprintln!("Failed to launch UI: {e}");
         std::process::exit(1);
