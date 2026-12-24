@@ -40,7 +40,8 @@ The installer automatically detects your distribution's package manager, ClamAV 
 | **Runtime Dependencies** | Python 3 + `PyQt5` / Qt5 C++ libraries (~100+ MB distro packages) | Zero interpreter/Qt runtime needed (single self-contained binary) |
 | **Tray Daemon Footprint** | Spawns full Qt GUI event loop (~45–80 MB RSS idle) | `--tray` runs pure D-Bus `ksni` daemon with no OpenGL context (~5–12 MB RSS idle) |
 | **Distribution Compatibility** | Varies across `rpm-ostree`, `dnf`, `apt`, `pacman`, `zypper` package names | Identical single compiled ELF binary across distros |
-- **Kernel-Level Pre-Execution Blocking (`OnAccessPrevention yes`)**: Uses Linux `fanotify` to block malicious file reads/executions before they run.
+- **Automatic Cloudflare WARP Setup**: The installer configures the official Cloudflare WARP repository and installs `cloudflare-warp` (`rpm-ostree`, `dnf`, `apt`, `zypper`) alongside ClamAV so WARP tunnel awareness and IDS/IPS integration work out of the box.
+- **Unified One-Click Start/Stop (`clam-start` / `clam-stop`)**: Start Protection and Stop Protection toggle ClamAV On-Access EDR, Web Filter, Apps Filter, Endpoint Firewall, and IDS/IPS together in one click or single command.
 - **Hardware-Adaptive Tuning**: Automatically detects CPU model, thread count, and total RAM to configure `MaxThreads`, `OnAccessMaxThreads`, `MaxConnectionQueueLength`, `OnAccessMaxFileSize`, and timeouts.
 - **PUA Detection**: Enables `DetectPUA yes` while excluding `Packed` and `Win.Packer` to minimize false positives on legitimate games and packed utilities.
 - **Active Quarantine Watcher (`clam-watcher`)**: Monitors `clamd` and `clamonacc` logs, atomically moves detected threats to `$HOME/clamav_quarantine` (locked to `root:root` `0700`), compresses them into password-protected ZIPs (`infected`, `chmod 400`), and sends desktop notifications (`notify-send`).
@@ -68,8 +69,8 @@ Launch **Linux ClamAV EDR** from your application menu, or run from terminal:
 | :--- | :--- |
 | `clamav-edr-ui` | Launch the Desktop Control Center & System Tray (`--tray` starts minimized in tray) |
 | `clam-status` | Show the live status of ClamAV EDR, Web Filter, Apps Filter, and Suricata IDS/IPS |
-| `clam-start` | Enable and start all ClamAV EDR services in safe dependency order |
-| `clam-stop` | Stop and disable all ClamAV EDR services and timers |
+| `clam-start` | Enable and start all ClamAV EDR, Web Filter, Apps Filter, Firewall, & IDS/IPS layers |
+| `clam-stop` | Stop and disable all ClamAV EDR, Web Filter, Apps Filter, Firewall, & IDS/IPS layers |
 | `clam-restore` | Interactively restore a quarantined file from `$HOME/clamav_quarantine` to `$HOME/clamav_restored` |
 | `clam-webfilter` | Manage CIS category `/etc/hosts` Web Filter & auto-update timer (`status`, `enable`, `disable`, `update`, `set-category`, `enable-autoupdate`) |
 | `clam-appfilter` | Manage `nftables` Apps Filter, offline isolation, & OpenSnitch (`status`, `enable`, `disable`, `block-ip`, `block-port`, `run-offline`) |

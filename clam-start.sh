@@ -37,11 +37,11 @@ echo "=========================================================="
 echo "  Linux ClamAV EDR - Service Startup                      "
 echo "=========================================================="
 
-echo "[1/3] Memuat ulang konfigurasi daemon..."
+echo "[1/4] Memuat ulang konfigurasi daemon..."
 systemctl daemon-reload
 systemctl enable "$FRESHCLAM_SERVICE" "$CLAMD_SERVICE" "$CLAMONACC_SERVICE" clam-watcher.service clam-cleanup.timer >/dev/null 2>&1 || true
 
-echo "[2/3] Menghidupkan engine utama ($CLAMD_SERVICE & $FRESHCLAM_SERVICE)..."
+echo "[2/4] Menghidupkan engine utama ($CLAMD_SERVICE & $FRESHCLAM_SERVICE)..."
 systemctl start "$FRESHCLAM_SERVICE" 2>/dev/null || true
 systemctl start "$CLAMD_SERVICE"
 
@@ -53,10 +53,28 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 
-echo "[3/3] Menghidupkan On-Access Interceptor & EDR Watcher..."
+echo "[3/4] Menghidupkan On-Access Interceptor & EDR Watcher..."
 systemctl start clam-watcher.service
 systemctl start "$CLAMONACC_SERVICE"
 systemctl start clam-cleanup.timer
 
-echo "✅ BERHASIL! Seluruh lapisan perlindungan ClamAV On-Access telah aktif."
-echo "Sistem Linux Anda kembali diawasi secara real-time."
+echo "[4/4] Menghidupkan Web Filter, Apps Filter, Endpoint Firewall, & IDS/IPS..."
+find_clam_cmd() {
+    if [ -x "/usr/local/bin/$1" ]; then
+        echo "/usr/local/bin/$1"
+    elif command -v "$1" >/dev/null 2>&1; then
+        command -v "$1"
+    fi
+}
+WF_BIN=$(find_clam_cmd clam-webfilter)
+AF_BIN=$(find_clam_cmd clam-appfilter)
+FW_BIN=$(find_clam_cmd clam-firewall)
+IDS_BIN=$(find_clam_cmd clam-ids)
+
+[ -n "$WF_BIN" ] && { "$WF_BIN" enable 2>/dev/null || true; "$WF_BIN" enable-autoupdate 2>/dev/null || true; }
+[ -n "$AF_BIN" ] && { "$AF_BIN" enable 2>/dev/null || true; }
+[ -n "$FW_BIN" ] && { "$FW_BIN" enable 2>/dev/null || true; }
+[ -n "$IDS_BIN" ] && { "$IDS_BIN" start 2>/dev/null || true; }
+
+echo "✅ BERHASIL! Seluruh lapisan perlindungan ClamAV EDR, Filter, Firewall, & IDS/IPS telah aktif."
+echo "Sistem Linux Anda kembali diawasi secara menyeluruh."

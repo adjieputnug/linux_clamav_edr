@@ -118,21 +118,61 @@ echo "  Detected RAM    : ${TOTAL_RAM_MB} MB"
 echo "  Tuning Profile  : clamd=${CLAMD_MAX_THREADS}T | clamonacc=${ONACCESS_MAX_THREADS}T | MaxFile=${ONACCESS_MAX_FILESIZE}"
 echo "=========================================================="
 
-# [TAHAP 1] Cek dan Instalasi Paket
-echo "[1/9] Memeriksa kebutuhan paket sistem..."
+# [TAHAP 1] Cek dan Instalasi Paket (ClamAV, Utilities, & Cloudflare WARP)
+echo "[1/9] Memeriksa kebutuhan paket sistem (termasuk Cloudflare WARP)..."
 NEED_INSTALL=false
-for bin in clamd clamonacc freshclam zip unzip; do
+for bin in clamd clamonacc freshclam zip unzip warp-cli; do
     if ! command -v "$bin" &> /dev/null; then
         NEED_INSTALL=true
         break
     fi
 done
 
+setup_cloudflare_warp_repo() {
+    case "$PKG_MGR" in
+        rpm-ostree|dnf)
+            if [ ! -f /etc/yum.repos.d/cloudflare-warp.repo ] && command -v curl &> /dev/null; then
+                echo "Menambahkan repositori resmi Cloudflare WARP ($PKG_MGR)..."
+                if ! curl -fsSL https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo -o /etc/yum.repos.d/cloudflare-warp.repo 2>/dev/null; then
+                    cat << 'WARPREPO' > /etc/yum.repos.d/cloudflare-warp.repo
+[cloudflare-warp]
+name=cloudflare-warp
+baseurl=https://pkg.cloudflareclient.com/rpm/43
+enabled=1
+gpgcheck=1
+gpgkey=https://pkg.cloudflareclient.com/pubkey.gpg
+WARPREPO
+                fi
+            fi
+            ;;
+        apt)
+            if [ ! -f /etc/apt/sources.list.d/cloudflare-client.list ]; then
+                echo "Menambahkan repositori resmi Cloudflare WARP (APT)..."
+                apt-get update
+                DEBIAN_FRONTEND=noninteractive apt-get install -y curl gnupg lsb-release ca-certificates
+                curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+                local codename
+                codename="$(lsb_release -cs 2>/dev/null || . /etc/os-release && echo "${VERSION_CODENAME:-bookworm}")"
+                echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $codename main" > /etc/apt/sources.list.d/cloudflare-client.list
+            fi
+            ;;
+        zypper)
+            if command -v zypper &> /dev/null && ! zypper repos 2>/dev/null | grep -q "cloudflare-warp"; then
+                echo "Menambahkan repositori resmi Cloudflare WARP (Zypper)..."
+                rpm --import https://pkg.cloudflareclient.com/pubkey.gpg 2>/dev/null || true
+                zypper --non-interactive addrepo -g -f https://pkg.cloudflareclient.com/rpm/43 cloudflare-warp 2>/dev/null || true
+            fi
+            ;;
+    esac
+}
+
 if [ "$NEED_INSTALL" = true ]; then
-    echo "Memasang paket ClamAV, Zip/Unzip, dan Notifikasi via $PKG_MGR..."
+    setup_cloudflare_warp_repo
+    echo "Memasang paket ClamAV, Zip/Unzip, Notifikasi, & Cloudflare WARP via $PKG_MGR..."
     case "$PKG_MGR" in
         rpm-ostree)
-            rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify
+            rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify cloudflare-warp || \
+                rpm-ostree install --idempotent clamav clamd clamav-update zip unzip libnotify
             echo "=========================================================="
             echo "⚠️  TAHAP 1 SELESAI (OS IMMUTABLE): REBOOT DIPERLUKAN ⚠️"
             echo "Paket telah ditanamkan ke layer rpm-ostree. Jalankan:"
@@ -142,17 +182,23 @@ if [ "$NEED_INSTALL" = true ]; then
             exit 0
             ;;
         dnf)
-            dnf install -y clamav clamd clamav-update zip unzip libnotify
+            dnf install -y clamav clamd clamav-update zip unzip libnotify cloudflare-warp || \
+                dnf install -y clamav clamd clamav-update zip unzip libnotify
             ;;
         apt)
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin
+            DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin cloudflare-warp || \
+                DEBIAN_FRONTEND=noninteractive apt-get install -y clamav clamav-daemon clamav-freshclam zip unzip libnotify-bin
             ;;
         pacman)
             pacman -Sy --noconfirm --needed clamav zip unzip libnotify
+            if ! command -v warp-cli &> /dev/null; then
+                echo "ℹ️  Arch Linux: Cloudflare WARP tersedia di AUR (cloudflare-warp-bin), pasang opsional via yay/paru."
+            fi
             ;;
         zypper)
             zypper --non-interactive install clamav zip unzip libnotify-tools
+            zypper --non-interactive install cloudflare-warp 2>/dev/null || true
             ;;
     esac
 fi
@@ -589,6 +635,7 @@ fi
 systemctl start clam-watcher.service
 systemctl start "$CLAMONACC_SERVICE"
 systemctl start clam-cleanup.timer
+systemctl enable --now warp-svc.service 2>/dev/null || true
 
 echo "=========================================================="
 echo "✅ INSTALASI & KONFIGURASI CLAMAV EDR SELESAI TOTAL!      "
