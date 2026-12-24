@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "clamav-edr-ui"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "eframe",
  "ksni",

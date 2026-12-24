@@ -1,6 +1,6 @@
 # Linux ClamAV EDR
 
-Universal automated installer, uninstaller, CLI security suite, and **Native Rust Desktop Control Center + Lightweight System Tray UI** combining **ClamAV Real-Time On-Access Prevention (`fanotify`)**, **CIS-Aligned Web Filter**, **nftables Apps Filter (+ OpenSnitch integration)**, **CIS Endpoint Firewall**, and **Suricata Network IDS + Hybrid TLS/JA3 Botnet Inspection + Active IPS Auto-Ban** across major Linux distributions.
+Universal automated installer, uninstaller, CLI security suite, and **Native Rust Desktop Control Center + Lightweight System Tray UI** combining **ClamAV Real-Time On-Access Prevention (`fanotify`)**, **Category-Based Web Filter**, **nftables Apps Filter (+ optional OpenSnitch integration)**, **Endpoint Firewall**, and **Suricata Network IDS + Hybrid TLS/JA3 Botnet Inspection + Active IPS Auto-Ban** across major Linux distributions.
 
 ## Supported Linux Distributions
 
@@ -24,13 +24,14 @@ The installer automatically detects your distribution's package manager, ClamAV 
   - **Quarantine Manager**: Browse, restore to `$HOME/clamav_restored`, or permanently delete quarantined archives.
   - **Live Logs**: Filterable `journalctl` viewer with `Threats Only (FOUND)` toggle.
   - **Exclusions Manager**: Add or remove `OnAccessExcludePath` folders directly from the UI.
-  - **Web Filter Tab**: Toggle DNS/`/etc/hosts` sinkhole, configure CIS category feeds (`Malware & Phishing`, `Botnet C2`, `Cryptomining`, `Ads & Trackers`, `Adult & Gambling`), enable/disable daily Threat Intel auto-update (`clam-intel-update.timer`), and manage custom domain blacklists/whitelists.
-  - **Apps Filter Tab**: Toggle `nftables` outbound filter, block/unblock IPs/CIDRs and TCP/UDP ports, launch isolated offline apps (`clamav-no-net` group), and control OpenSnitch.
-  - **Firewall Tab (`clam-firewall`)**: CIS-aligned Endpoint Firewall (`inet clamav_edr_firewall`) with quick toggles for **Block ICMP Ping**, **Block Inbound SSH (22)**, **Default-Deny Unsolicited Inbound**, **Anti-Port-Scan** (Null/Xmas/SYN-FIN/SYN-RST), and custom inbound/outbound TCP/UDP port & IPv4/CIDR blocking.
-  - **IDS / IPS Tab**: Setup/start/stop Suricata IDS + `clam-ips-watcher.service` auto-ban, update Emerging Threats Open + **abuse.ch SSLBL / JA3** + **Feodo Tracker C2** + **Spamhaus DROP** feeds, view `eve.json` alerts, control Cloudflare WARP (`warp-cli` + `CloudflareWARP` interface auto-detection), and ban/unban IPv4 addresses in `nftables` (24h TTL).
-- **Web Filter & Daily Auto-Update (`clam-webfilter`)**: Organizes **Curben Malware-Filter (URLhaus & Phishing mirrors)**, **Phishing Army**, **Firebog RPiList Malware**, **NoCoin**, and **StevenBlack Hosts** into toggleable CIS Controls v8 categories inside `/etc/hosts` (`0.0.0.0`) with custom blacklist/whitelist overrides, DNS cache flushing, and daily systemd timer updates (`clam-intel-update.timer`).
+  - **Web Filter Tab**: Toggle DNS/`/etc/hosts` sinkhole, configure category feeds (`Malware & Phishing`, `Botnet C2`, `Cryptomining`, `Ads & Trackers`, `Adult & Gambling`), enable/disable daily Threat Intel auto-update (`clam-intel-update.timer`), and manage custom domain blacklists/whitelists.
+  - **Apps Filter Tab**: Toggle `nftables` outbound filter, block/unblock IPs/CIDRs and TCP/UDP ports, launch isolated offline apps (`clamav-no-net` group), and control optional OpenSnitch.
+  - **Firewall Tab (`clam-firewall`)**: Endpoint Firewall (`inet clamav_edr_firewall`) with quick toggles for **Block ICMP Ping**, **Block Inbound SSH (22)**, **Default-Deny Unsolicited Inbound**, **Anti-Port-Scan** (Null/Xmas/SYN-FIN/SYN-RST), and custom inbound/outbound TCP/UDP port & IPv4/CIDR blocking.
+  - **IDS / IPS Tab**: Setup/start/stop Suricata IDS + `clam-ips-watcher.service` auto-ban, update Emerging Threats Open + **abuse.ch SSLBL / JA3** + **Feodo Tracker C2** + **Spamhaus DROP** feeds, view last signature update timestamp, toggle daily auto-update, inspect `eve.json` alerts, control Cloudflare WARP (`warp-cli` + `CloudflareWARP` interface auto-detection), and ban/unban IPv4 addresses in `nftables` (24h TTL).
+  - **About Tab**: Displays application version, author, MIT license, GitHub repository URL, and upstream project references/licenses.
+- **Web Filter & Daily Auto-Update (`clam-webfilter`)**: Organizes **Curben Malware-Filter (URLhaus & Phishing mirrors)**, **Phishing Army**, **Firebog RPiList Malware**, **NoCoin**, and **StevenBlack Hosts** into toggleable security categories inside `/etc/hosts` (`0.0.0.0`) with custom blacklist/whitelist overrides, DNS cache flushing, and daily systemd timer updates (`clam-intel-update.timer`).
 - **Apps Filter (`clam-appfilter`)**: Manages `nftables` table `inet clamav_edr_appfilter` to block outbound IPv4/CIDR targets and TCP/UDP ports, provides per-app network isolation via the `clamav-no-net` group (`clam-appfilter run-offline <cmd>`), and integrates with OpenSnitch.
-- **CIS Endpoint Firewall (`clam-firewall`)**: Hardens host ingress/egress via `nftables` (`inet clamav_edr_firewall`, running cleanly alongside `firewalld`/`ufw`) with persistent systemd boot unit (`clam-firewall.service`).
+- **Endpoint Firewall (`clam-firewall`)**: Hardens host ingress/egress via `nftables` (`inet clamav_edr_firewall`, running cleanly alongside `firewalld`/`ufw`) with persistent systemd boot unit (`clam-firewall.service`).
 - **Network IDS, Hybrid TLS/JA3 Botnet Inspection & Active IPS (`clam-ids`)**: Zero-breakage TLS/SSL botnet detection inspecting TLS SNI, X.509 certificates, and **JA3** fingerprints via **Suricata** + **abuse.ch SSLBL** rules alongside **Emerging Threats Open**, automatically prefers `CloudflareWARP` interface when WARP is connected, enforces **Feodo Tracker C2** & **Spamhaus DROP** blocklists in kernel `nftables` (`inet clamav_edr_ips c2_blocklist`), and bans external severity `<= 2` attackers for 24 hours (`banned_ips`).
 
 ### Why Native Rust Instead of Python/PyQt5?
@@ -72,10 +73,10 @@ Launch **Linux ClamAV EDR** from your application menu, or run from terminal:
 | `clam-start` | Enable and start all ClamAV EDR, Web Filter, Apps Filter, Firewall, & IDS/IPS layers |
 | `clam-stop` | Stop and disable all ClamAV EDR, Web Filter, Apps Filter, Firewall, & IDS/IPS layers |
 | `clam-restore` | Interactively restore a quarantined file from `$HOME/clamav_quarantine` to `$HOME/clamav_restored` |
-| `clam-webfilter` | Manage CIS category `/etc/hosts` Web Filter & auto-update timer (`status`, `enable`, `disable`, `update`, `set-category`, `enable-autoupdate`) |
+| `clam-webfilter` | Manage category-based `/etc/hosts` Web Filter & auto-update timer (`status`, `enable`, `disable`, `update`, `set-category`, `enable-autoupdate`) |
 | `clam-appfilter` | Manage `nftables` Apps Filter, offline isolation, & OpenSnitch (`status`, `enable`, `disable`, `block-ip`, `block-port`, `run-offline`) |
-| `clam-firewall` | Manage CIS Endpoint Firewall (`status`, `enable`, `disable`, `toggle`, `block-port`, `block-ip`) |
-| `clam-ids` | Manage Suricata IDS, SSLBL/JA3, C2 blocklists, WARP, & IPS auto-ban (`status`, `setup`, `start`, `stop`, `update-intel`, `alerts`, `ban`, `unban`) |
+| `clam-firewall` | Manage Endpoint Firewall (`status`, `enable`, `disable`, `toggle`, `block-port`, `block-ip`) |
+| `clam-ids` | Manage Suricata IDS, SSLBL/JA3, C2 blocklists, daily auto-update, WARP, & IPS auto-ban (`status`, `setup`, `start`, `stop`, `update-intel`, `enable-autoupdate`, `alerts`, `ban`, `unban`) |
 
 ## Uninstallation
 
@@ -108,7 +109,6 @@ The project configures and orchestrates the following upstream open-source proje
 | **Firebog / RPiList Malware** | https://v.firebog.net/ | Community Open Feed |
 | **NoCoin (`adblock-nocoin-list`)** | https://github.com/hoshsadiq/adblock-nocoin-list | MIT |
 | **StevenBlack Unified Hosts** | https://github.com/StevenBlack/hosts | MIT |
-| **CIS Controls v8** (Category Alignment) | https://www.cisecurity.org/controls | Reference Framework |
 | **nftables** (Netfilter) | https://netfilter.org/projects/nftables/ | GPL-2.0 |
 | **OpenSnitch** | https://github.com/evilsocket/opensnitch | GPL-3.0 |
 | **Suricata** (OISF) | https://suricata.io/ \| https://github.com/OISF/suricata | GPL-2.0 |
