@@ -92,6 +92,14 @@ validate_domain() {
 }
 
 flush_dns_cache() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet warp-svc 2>/dev/null; then
+            systemctl restart warp-svc >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+            systemctl reload-or-restart systemd-resolved >/dev/null 2>&1 || true
+        fi
+    fi
     if command -v resolvectl >/dev/null 2>&1; then
         resolvectl flush-caches >/dev/null 2>&1 || true
     fi
